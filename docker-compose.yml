@@ -17,5 +17,9 @@ services:
       JWT_SECRET: "改成至少32位随机字符串"
       SYNC_INTERVAL_SECS: "600"
       # FULL_SYNC_HOUR: "3"
+      # 缩略图抽帧（封面缺失/失效时用 ffmpeg 抽帧补齐）
+      # THUMB_BACKFILL: "on"          # 后台批量补齐开关，off 关闭
+      # THUMB_BACKFILL_PER_MIN: "30"  # 后台补齐速率（条/分钟）
+      # THUMB_CONCURRENCY: "2"        # 同时抽帧数上限
     volumes:
       - ./data:/data

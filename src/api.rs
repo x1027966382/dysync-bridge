@@ -3,6 +3,7 @@ use crate::config::Config;
 use crate::db::{row_to_video, Db, VIDEO_COLS, VIDEO_FROM};
 use crate::model::type_code;
 use crate::sync::{now_ms, Syncer};
+use crate::thumb::{ThumbService, ON_DEMAND_WAIT};
 use crate::upstream::Upstream;
 use axum::{
     body::Body,
@@ -23,6 +24,7 @@ pub struct AppState {
     pub db: Arc<Db>,
     pub upstream: Arc<Upstream>,
     pub syncer: Arc<Syncer>,
+    pub thumbs: Arc<ThumbService>,
 }
 
 fn ok(data: Value) -> Response {
@@ -81,11 +83,19 @@ async fn login(State(state): State<AppState>, Json(req): Json<LoginReq>) -> Resp
 
 async fn health(State(state): State<AppState>) -> Response {
     let st = state.syncer.status();
+    let thumbs = state.thumbs.clone();
+    let db = state.db.clone();
+    let (total, thumb_stats) = tokio::task::spawn_blocking(move || {
+        (db.video_count(), thumbs.stats())
+    })
+    .await
+    .unwrap_or((0, json!({})));
     ok(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "upstream": st.upstream,
-        "totalVideos": state.db.video_count(),
+        "totalVideos": total,
+        "thumbs": thumb_stats,
     }))
 }
 
@@ -588,10 +598,27 @@ async fn image(
             found = fetch_valid_image(state.upstream.get_url(&url).await.ok()).await;
         }
     }
+    if found.is_none() && kind == "cover" {
+        // 3) ffmpeg frame extraction. Wait briefly; if it takes longer the
+        // extraction keeps running in the background and caches for the
+        // next request (grid tolerates one 404).
+        state.thumbs.mark_cover_failed(id);
+        let thumbs = state.thumbs.clone();
+        let owned_id = id.to_string();
+        let mut task = tokio::spawn(async move { thumbs.ensure_thumb(&owned_id).await });
+        match tokio::time::timeout(ON_DEMAND_WAIT, &mut task).await {
+            Ok(Ok(Some(bytes))) => found = Some((bytes, "image/jpeg")),
+            Ok(_) => {}
+            Err(_) => tracing::debug!(id, "thumbnail extraction still running in background"),
+        }
+    }
     match found {
         Some((bytes, ct)) => {
             let _ = tokio::fs::create_dir_all(&cache_dir).await;
             let _ = tokio::fs::write(&cache_file, &bytes).await;
+            if kind == "cover" {
+                state.thumbs.mark_cached(id);
+            }
             Response::builder()
                 .header(header::CONTENT_TYPE, ct)
                 .header(header::CACHE_CONTROL, "public, max-age=86400")
@@ -612,7 +639,12 @@ async fn avatar(State(s): State<AppState>, h: HeaderMap, Path(id): Path<String>,
 
 async fn sync_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     require_auth!(&state, &headers);
-    ok(serde_json::to_value(state.syncer.status()).unwrap_or(Value::Null))
+    let mut v = serde_json::to_value(state.syncer.status()).unwrap_or(Value::Null);
+    let thumbs = state.thumbs.clone();
+    if let Ok(stats) = tokio::task::spawn_blocking(move || thumbs.stats()).await {
+        v["thumbs"] = stats;
+    }
+    ok(v)
 }
 
 #[derive(Deserialize, Default)]

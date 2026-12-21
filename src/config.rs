@@ -13,6 +13,13 @@ pub struct Config {
     pub jwt_secret: String,
     pub sync_interval_secs: u64,
     pub full_sync_hour: Option<u32>,
+    /// Max concurrent ffmpeg thumbnail extractions.
+    pub thumb_concurrency: usize,
+    /// Background thumbnail backfill on/off.
+    pub thumb_backfill: bool,
+    /// Backfill rate limit (videos per minute).
+    pub thumb_backfill_per_min: u32,
+    pub ffmpeg_path: String,
 }
 
 fn var(key: &str, default: &str) -> String {
@@ -43,6 +50,13 @@ impl Config {
             jwt_secret,
             sync_interval_secs: var("SYNC_INTERVAL_SECS", "600").parse().unwrap_or(600),
             full_sync_hour: env::var("FULL_SYNC_HOUR").ok().and_then(|v| v.parse().ok()),
+            thumb_concurrency: var("THUMB_CONCURRENCY", "2").parse().unwrap_or(2),
+            thumb_backfill: !matches!(
+                var("THUMB_BACKFILL", "on").trim().to_ascii_lowercase().as_str(),
+                "off" | "false" | "0" | "no"
+            ),
+            thumb_backfill_per_min: var("THUMB_BACKFILL_PER_MIN", "30").parse().unwrap_or(30),
+            ffmpeg_path: var("FFMPEG_PATH", "ffmpeg"),
         })
     }
 }

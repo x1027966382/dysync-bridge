@@ -4,6 +4,7 @@ mod config;
 mod db;
 mod model;
 mod sync;
+mod thumb;
 mod upstream;
 
 use api::AppState;
@@ -56,8 +57,15 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    let thumbs = Arc::new(thumb::ThumbService::new(
+        cfg.clone(),
+        db.clone(),
+        Some(syncer.clone()),
+    ));
+    tokio::spawn(thumbs.clone().backfill_loop());
+
     api::purge_poisoned_image_cache(&cfg.data_dir).await;
-    let state = AppState { cfg: cfg.clone(), db, upstream, syncer };
+    let state = AppState { cfg: cfg.clone(), db, upstream, syncer, thumbs };
     let app = api::router(state);
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
     tracing::info!("dysync-bridge listening on {} upstream={}", cfg.listen, cfg.upstream_url);

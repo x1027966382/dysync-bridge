@@ -40,6 +40,11 @@ CREATE TABLE IF NOT EXISTS collections (
   cover_url TEXT, video_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS thumb_state (
+  id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT
+);
 CREATE TABLE IF NOT EXISTS summary_cache (key TEXT PRIMARY KEY, value INTEGER NOT NULL DEFAULT 0);
 CREATE VIRTUAL TABLE IF NOT EXISTS videos_fts USING fts5(
   title, author_name, tag1, tag2, tag3,
@@ -73,6 +78,8 @@ CREATE INDEX IF NOT EXISTS idx_videos_type_rand ON videos(type, rand_key) WHERE 
 CREATE INDEX IF NOT EXISTS idx_videos_author_rand ON videos(author_id, rand_key) WHERE deleted_at IS NULL AND playable=1;
 CREATE INDEX IF NOT EXISTS idx_videos_cate_rand ON videos(cate_id, rand_key) WHERE deleted_at IS NULL AND playable=1;
 CREATE INDEX IF NOT EXISTS idx_videos_type_playable ON videos(type) WHERE deleted_at IS NULL AND playable=1;
+CREATE INDEX IF NOT EXISTS idx_videos_no_cover ON videos(id)
+  WHERE deleted_at IS NULL AND playable=1 AND (cover_url IS NULL OR cover_url='');
 CREATE INDEX IF NOT EXISTS idx_authors_count ON authors(video_count DESC);
 CREATE INDEX IF NOT EXISTS idx_authors_recent ON authors(last_sync_time DESC);
 "#;

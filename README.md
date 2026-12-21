@@ -28,6 +28,9 @@ docker pull ghcr.io/x1027966382/dysync-bridge:latest
 | `DATA_DIR` | 否 | 默认 `/data`（SQLite + 封面缓存，compose 已挂卷） |
 | `SYNC_INTERVAL_SECS` | 否 | 增量同步间隔，默认 600 秒 |
 | `FULL_SYNC_HOUR` | 否 | 每日全量对账的小时（0–23，UTC），不设则只在首次/手动全量 |
+| `THUMB_BACKFILL` | 否 | 缩略图后台补齐开关，默认 `on`，`off` 关闭 |
+| `THUMB_BACKFILL_PER_MIN` | 否 | 后台补齐速率（条/分钟），默认 30 |
+| `THUMB_CONCURRENCY` | 否 | 同时抽帧的 ffmpeg 数量上限，默认 2 |
 
 首次启动自动全量同步（5.6 万条约几分钟），之后每 10 分钟增量同步。
 App 里把服务器地址改成 `http://<NAS地址>:10202`，用 `ADMIN_USER/ADMIN_PASS` 登录。
@@ -49,7 +52,7 @@ App 里把服务器地址改成 `http://<NAS地址>:10202`，用 `ADMIN_USER/ADM
 | `GET /api/authors` | 博主列表：`keyword`、`page`、`pageSize`、`sort=count\|recent` |
 | `GET /api/video/{id}` | 视频详情 |
 | `GET /api/video/{id}/play` | 播放流代理，Range 透传（支持拖动进度） |
-| `GET /api/video/{id}/cover` | 封面，本地缓存 |
+| `GET /api/video/{id}/cover` | 封面：本地缓存 → 实体封面 → ffmpeg 抽帧生成（宽 360 JPEG）后缓存 |
 | `GET /api/video/{id}/avatar` | 博主头像，本地缓存 |
 | `GET /api/sync/status` | 同步状态：运行中/模式/上游状态/上次结果/水位线 |
 | `POST /api/sync/run?mode=incremental\|full` | 手动触发同步（异步） |
@@ -94,6 +97,11 @@ DysyncApp ──▶ dysync-bridge (axum + SQLite) ──▶ 抖小云旧版 :101
 
 - 同步：增量按 `syncTime` 水位线倒序拉取；全量对账软删已消失条目；
   收藏夹列表走上游 cate 接口，不可用时从视频 `cateId` 反推。
+- 缩略图：封面缺失/失效时用 ffmpeg 从播放流抽帧（长视频取 10% 处，否则第 1 秒，
+  失败退到第 0 秒），同 id 并发只抽一次，全局并发受 `THUMB_CONCURRENCY` 限制；
+  后台按 `THUMB_BACKFILL_PER_MIN` 速率补齐无封面视频（同步期间暂停），
+  失败记录在 `thumb_state` 表退避重试（最多 3 次后冷却 7 天）。
+  `/api/health` 与 `/api/sync/status` 的 `thumbs` 字段给出 cached/failed/pending 计数。
 - 鉴权：中间层自有 JWT（HS256），与抖小云凭据解耦，App 拿不到抖小云密码。
 - 资源：空闲内存 <50MB，单容器，数据在 `/data` 卷。
 
