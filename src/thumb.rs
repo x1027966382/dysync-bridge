@@ -281,12 +281,20 @@ impl ThumbService {
         json!({
             "cached": count("SELECT COUNT(*) FROM thumb_state WHERE status='ok'"),
             "failed": count("SELECT COUNT(*) FROM thumb_state WHERE status='failed'"),
+            // Split so both halves are index-only: no-cover videos via the
+            // partial idx_videos_no_cover, cover_failed via thumb_state
+            // status index. The single LEFT JOIN form full-scanned the wide
+            // videos table on every /api/health probe (~130ms at 56k rows
+            // in simulation, worse cold on the NAS).
             "pending": count(
-                "SELECT COUNT(*) FROM videos v
-                 LEFT JOIN thumb_state t ON t.id=v.id
-                 WHERE v.deleted_at IS NULL AND v.playable=1
-                   AND (v.cover_url IS NULL OR v.cover_url='' OR t.status='cover_failed')
-                   AND (t.status IS NULL OR t.status='cover_failed')"
+                "SELECT
+                   (SELECT COUNT(*) FROM videos v LEFT JOIN thumb_state t ON t.id=v.id
+                     WHERE v.deleted_at IS NULL AND v.playable=1
+                       AND (v.cover_url IS NULL OR v.cover_url='')
+                       AND (t.status IS NULL OR t.status='cover_failed'))
+                   + (SELECT COUNT(*) FROM thumb_state t CROSS JOIN videos v ON v.id=t.id
+                     WHERE t.status='cover_failed' AND v.deleted_at IS NULL AND v.playable=1
+                       AND v.cover_url IS NOT NULL AND v.cover_url<>'')"
             ),
             "backfillEnabled": self.cfg.thumb_backfill,
             "cacheBytes": cache_bytes(&self.cache_dir()),

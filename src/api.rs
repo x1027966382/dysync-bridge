@@ -296,7 +296,9 @@ fn feed_query(db: &Db, q: &FeedQuery) -> Result<Value, String> {
 async fn categories(State(state): State<AppState>, headers: HeaderMap) -> Response {
     require_auth!(&state, &headers);
     let db = state.db.clone();
+    let started = std::time::Instant::now();
     let result = tokio::task::spawn_blocking(move || categories_query(&db)).await;
+    log_slow("categories", started);
     match result {
         Ok(v) => ok(v),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
@@ -304,8 +306,7 @@ async fn categories(State(state): State<AppState>, headers: HeaderMap) -> Respon
 }
 
 fn categories_query(db: &Db) -> Value {
-    let stats = db.category_stats();
-    let mut items: Vec<(String, i64)> = db.category_counts();
+    let (mut items, stats) = db.category_counts_and_stats();
     let uncategorized = stats.total - stats.categorized;
     if uncategorized > 0 {
         items.push((crate::category::OTHER.to_string(), uncategorized));

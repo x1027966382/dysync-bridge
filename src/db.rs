@@ -91,6 +91,11 @@ CREATE INDEX IF NOT EXISTS idx_videos_no_cover ON videos(id)
 CREATE INDEX IF NOT EXISTS idx_videos_category_sync ON videos(category, sync_time DESC) WHERE deleted_at IS NULL AND playable=1;
 CREATE INDEX IF NOT EXISTS idx_videos_category_rand ON videos(category, rand_key) WHERE deleted_at IS NULL AND playable=1;
 CREATE INDEX IF NOT EXISTS idx_videos_type_category_rand ON videos(type, category, rand_key) WHERE deleted_at IS NULL AND playable=1;
+CREATE INDEX IF NOT EXISTS idx_videos_category_stats ON videos(category,
+  ((tag1 IS NOT NULL AND tag1<>'') OR (tag2 IS NOT NULL AND tag2<>'') OR (tag3 IS NOT NULL AND tag3<>'')))
+  WHERE deleted_at IS NULL AND playable=1;
+CREATE INDEX IF NOT EXISTS idx_thumb_state_status ON thumb_state(status, id);
+CREATE INDEX IF NOT EXISTS idx_avatar_state_status ON avatar_state(status, author_id);
 CREATE INDEX IF NOT EXISTS idx_authors_count ON authors(video_count DESC);
 CREATE INDEX IF NOT EXISTS idx_authors_recent ON authors(last_sync_time DESC);
 "#;
@@ -318,21 +323,19 @@ impl Db {
         category_stats_conn(&conn)
     }
 
-    /// (style, count) for playable videos, count desc; uncategorized
-    /// rows are reported by the caller as 其他.
-    pub fn category_counts(&self) -> Vec<(String, i64)> {
+    /// Per-style counts (count desc, uncategorized excluded — the caller
+    /// reports those as 其他) plus aggregate stats, in ONE index-only pass.
+    ///
+    /// The old shape ran two queries, and the stats one
+    /// (COUNT + SUM(category/tag flags) with no GROUP BY) made the planner
+    /// scan idx_videos_type_playable and do 56k random row lookups into the
+    /// wide videos table (raw_json) for the tag columns — ~1.7s on the NAS.
+    /// GROUP BY category over the covering idx_videos_category_stats index
+    /// (category + has-tag expression) never touches the table: ~7ms at
+    /// 56k rows in local simulation, no server-side cache involved.
+    pub fn category_counts_and_stats(&self) -> (Vec<(String, i64)>, CategoryStats) {
         let conn = self.read();
-        let mut out = Vec::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT category, COUNT(*) FROM videos
-             WHERE deleted_at IS NULL AND playable=1 AND category IS NOT NULL
-             GROUP BY category ORDER BY COUNT(*) DESC, category ASC",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
-                out = rows.flatten().collect();
-            }
-        }
-        out
+        category_groups_conn(&conn)
     }
 
     pub fn summary_cache(&self) -> std::collections::HashMap<String, i64> {
@@ -413,23 +416,49 @@ pub struct CategoryStats {
     pub tag_covered: i64,
 }
 
-fn category_stats_conn(conn: &Connection) -> CategoryStats {
-    conn.query_row(
-        "SELECT COUNT(*),
-                COALESCE(SUM(category IS NOT NULL), 0),
-                COALESCE(SUM((tag1 IS NOT NULL AND tag1<>'') OR (tag2 IS NOT NULL AND tag2<>'')
-                             OR (tag3 IS NOT NULL AND tag3<>'')), 0)
-         FROM videos WHERE deleted_at IS NULL AND playable=1",
-        [],
-        |r| {
-            Ok(CategoryStats {
-                total: r.get(0)?,
-                categorized: r.get(1)?,
-                tag_covered: r.get(2)?,
-            })
-        },
+/// Must match the expression in idx_videos_category_stats verbatim so the
+/// planner can answer from the index alone.
+const HAS_TAG_EXPR: &str = "((tag1 IS NOT NULL AND tag1<>'') OR (tag2 IS NOT NULL AND tag2<>'') \
+                            OR (tag3 IS NOT NULL AND tag3<>''))";
+
+/// One GROUP BY category pass over the covering index; returns per-style
+/// counts (count desc, NULL category excluded) and the aggregate stats
+/// derived from the same rows. See category_counts_and_stats.
+fn category_groups_sql() -> String {
+    format!(
+        "SELECT category, COUNT(*), COALESCE(SUM({HAS_TAG_EXPR}), 0) FROM videos \
+         WHERE deleted_at IS NULL AND playable=1 GROUP BY category"
     )
-    .unwrap_or_default()
+}
+
+fn category_groups_conn(conn: &Connection) -> (Vec<(String, i64)>, CategoryStats) {
+    let sql = category_groups_sql();
+    let mut counts: Vec<(String, i64)> = Vec::new();
+    let mut stats = CategoryStats::default();
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        }) {
+            for (category, n, tagged) in rows.flatten() {
+                stats.total += n;
+                stats.tag_covered += tagged;
+                if let Some(category) = category.filter(|c| !c.is_empty()) {
+                    stats.categorized += n;
+                    counts.push((category, n));
+                }
+            }
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    (counts, stats)
+}
+
+fn category_stats_conn(conn: &Connection) -> CategoryStats {
+    category_groups_conn(conn).1
 }
 
 fn recompute_categories_conn(conn: &Connection) -> anyhow::Result<CategoryStats> {
@@ -604,3 +633,29 @@ pub fn row_to_video(row: &rusqlite::Row) -> rusqlite::Result<Video> {
 
 pub const VIDEO_COLS: &str = "v.*, c.name AS cate_name";
 pub const VIDEO_FROM: &str = "FROM videos v LEFT JOIN collections c ON c.id=v.cate_id";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn category_groups_query_is_index_only() {
+        // Regression guard: the stats aggregation must stay on the covering
+        // idx_videos_category_stats index, not fall back to scanning the
+        // wide videos table (the ~1.7s /api/categories on the NAS).
+        let db = Db::memory();
+        let conn = db.read();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", category_groups_sql()))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(
+            plan.iter().any(|p| p.contains("USING INDEX idx_videos_category_stats")),
+            "plan should use covering index, got {plan:?}"
+        );
+    }
+}
