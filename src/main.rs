@@ -1,5 +1,6 @@
 mod api;
 mod avatar;
+mod category;
 mod auth;
 mod config;
 mod db;

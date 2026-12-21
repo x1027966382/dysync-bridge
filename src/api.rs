@@ -88,11 +88,12 @@ async fn health(State(state): State<AppState>) -> Response {
     let thumbs = state.thumbs.clone();
     let avatars = state.avatars.clone();
     let db = state.db.clone();
-    let (total, thumb_stats, avatar_stats) = tokio::task::spawn_blocking(move || {
-        (db.video_count(), thumbs.stats(), avatars.stats())
+    let (total, thumb_stats, avatar_stats, cat_stats) = tokio::task::spawn_blocking(move || {
+        (db.video_count(), thumbs.stats(), avatars.stats(), db.category_stats())
     })
     .await
-    .unwrap_or((0, json!({}), json!({})));
+    .unwrap_or_default();
+    let pct = |n: i64| if cat_stats.total > 0 { n as f64 / cat_stats.total as f64 } else { 0.0 };
     ok(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
@@ -100,6 +101,14 @@ async fn health(State(state): State<AppState>) -> Response {
         "totalVideos": total,
         "thumbs": thumb_stats,
         "avatars": avatar_stats,
+        "categories": {
+            "total": cat_stats.total,
+            "categorized": cat_stats.categorized,
+            "uncategorized": cat_stats.total - cat_stats.categorized,
+            "categorizedCoverage": pct(cat_stats.categorized),
+            "tagCovered": cat_stats.tag_covered,
+            "tagCoverage": pct(cat_stats.tag_covered),
+        },
     }))
 }
 
@@ -112,6 +121,7 @@ struct FeedQuery {
     #[serde(rename = "authorId")]
     author_id: Option<String>,
     keyword: Option<String>,
+    category: Option<String>,
     order: Option<String>,
     seed: Option<i64>,
     page: Option<i64>,
@@ -167,6 +177,18 @@ fn feed_query(db: &Db, q: &FeedQuery) -> Result<Value, String> {
         where_.push("v.author_id = ?".into());
         args.push(a.to_string().into());
     }
+    let category_filter = q.category.as_deref().map(str::trim).filter(|c| !c.is_empty());
+    if let Some(c) = category_filter {
+        if !crate::category::STYLES.contains(&c) {
+            return Err("unknown category".into());
+        }
+        if c == crate::category::OTHER {
+            where_.push("v.category IS NULL".into());
+        } else {
+            where_.push("v.category = ?".into());
+            args.push(c.to_string().into());
+        }
+    }
     let keyword = q.keyword.as_deref().map(str::trim).filter(|k| !k.is_empty());
     if let Some(keyword) = keyword {
         // FTS5 trigram needs >=3 chars; shorter keywords fall back to LIKE.
@@ -185,7 +207,7 @@ fn feed_query(db: &Db, q: &FeedQuery) -> Result<Value, String> {
     let conn = db.read();
 
     // Total: summary cache for the common unfiltered / type-only cases.
-    let cacheable = keyword.is_none() && cate_filter.is_none() && author_filter.is_none();
+    let cacheable = keyword.is_none() && cate_filter.is_none() && author_filter.is_none() && category_filter.is_none();
     let total: i64 = if cacheable {
         let key = match type_filter {
             Some(t) => format!("type_{t}"),
@@ -269,6 +291,32 @@ fn feed_query(db: &Db, q: &FeedQuery) -> Result<Value, String> {
         "page": page, "pageIndex": page, "pageSize": size,
         "hasMore": page * size < total,
     }))
+}
+
+async fn categories(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    require_auth!(&state, &headers);
+    let db = state.db.clone();
+    let result = tokio::task::spawn_blocking(move || categories_query(&db)).await;
+    match result {
+        Ok(v) => ok(v),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+fn categories_query(db: &Db) -> Value {
+    let stats = db.category_stats();
+    let mut items: Vec<(String, i64)> = db.category_counts();
+    let uncategorized = stats.total - stats.categorized;
+    if uncategorized > 0 {
+        items.push((crate::category::OTHER.to_string(), uncategorized));
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    }
+    let items: Vec<Value> = items
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(name, count)| json!({"name": name, "count": count}))
+        .collect();
+    json!({"items": items, "total": stats.total, "categorized": stats.categorized})
 }
 
 async fn summary(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -697,6 +745,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(health))
         .route("/api/auth/login", post(login))
         .route("/api/feed", get(feed))
+        .route("/api/categories", get(categories))
         .route("/api/summary", get(summary))
         .route("/api/authors", get(authors))
         .route("/api/video/{id}", get(video_detail))
@@ -839,6 +888,87 @@ mod tests {
         assert!(!cover.join("bad.img").exists());
         assert!(dir.join("cache/.img-validated-v1").exists());
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn category_filter_vote_and_counts() {
+        let db = Db::memory();
+        let mk = |id: &str, title: &str, author: &str, tags: Vec<&str>, sync: i64| UpstreamVideo {
+            id: id.into(),
+            aweme_id: None,
+            title: title.into(),
+            author_id: format!("u{author}"),
+            author: author.into(),
+            avatar_url: String::new(),
+            avatar_path: String::new(),
+            cover_url: String::new(),
+            type_code: 3,
+            cate_id: None,
+            tags: tags.into_iter().map(|t| t.to_string()).collect(),
+            file_size: 100,
+            file_hash: None,
+            resolution: "1080x1920".into(),
+            create_time: sync,
+            sync_time: sync,
+            playable: true,
+            raw_json: "{}".into(),
+        };
+        let mut items = Vec::new();
+        // 博主甲：7 条舞蹈 + 1 条无信号 -> 无信号条被作者投票补为舞蹈。
+        for i in 0..7 {
+            items.push(mk(&format!("d{i}"), "跳舞视频", "甲", vec!["舞蹈"], 1000 + i));
+        }
+        items.push(mk("d7", "随手拍", "甲", vec!["娱乐"], 1007));
+        // 博主乙：美食 2 条（不足投票门槛）+ 无信号 1 条 -> 其他。
+        items.push(mk("f0", "探店", "乙", vec!["美食"], 2000));
+        items.push(mk("f1", "做菜", "乙", vec!["美食", "菜谱"], 2001));
+        items.push(mk("x0", "随手拍", "乙", vec![], 2002));
+        db.upsert_page(&items).unwrap();
+
+        // Direct classification is materialized at upsert time.
+        let feed = |category: &str| -> Vec<Value> {
+            let q = FeedQuery {
+                category: Some(category.into()),
+                order: Some("latest".into()),
+                page_size: Some(60),
+                ..Default::default()
+            };
+            feed_query(&db, &q).unwrap()["items"].as_array().unwrap().clone()
+        };
+        assert_eq!(feed("舞蹈").len(), 7);
+        assert_eq!(feed("美食").len(), 2);
+        assert_eq!(feed("美食")[0]["category"], "美食");
+
+        let stats = db.recompute_categories().unwrap();
+        assert_eq!(stats.total, 11);
+        assert_eq!(stats.categorized, 10, "author vote fills d7");
+        assert_eq!(stats.tag_covered, 10);
+        assert_eq!(feed("舞蹈").len(), 8);
+        let other = feed("其他");
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0]["id"], "x0");
+        assert_eq!(other[0]["category"], "其他");
+
+        // Category combines with type/author/keyword filters.
+        let q = FeedQuery {
+            category: Some("舞蹈".into()),
+            author_id: Some("u甲".into()),
+            keyword: Some("跳舞".into()),
+            order: Some("latest".into()),
+            page_size: Some(60),
+            ..Default::default()
+        };
+        assert_eq!(feed_query(&db, &q).unwrap()["total"], 7);
+        let bad = FeedQuery { category: Some("不存在".into()), ..Default::default() };
+        assert!(feed_query(&db, &bad).is_err());
+
+        let cats = categories_query(&db);
+        assert_eq!(cats["total"], 11);
+        assert_eq!(cats["categorized"], 10);
+        let items = cats["items"].as_array().unwrap();
+        assert_eq!(items[0], json!({"name": "舞蹈", "count": 8}));
+        assert_eq!(items[1], json!({"name": "美食", "count": 2}));
+        assert_eq!(items[2], json!({"name": "其他", "count": 1}));
     }
 
     #[test]

@@ -16,6 +16,8 @@ pub struct Video {
     pub type_code: i64,
     pub cate_id: Option<String>,
     pub cate_name: Option<String>,
+    /// Materialized style category (舞蹈/美食/.../其他). See category.rs.
+    pub category: String,
     pub tags: Vec<String>,
     pub cover_url: String,
     pub avatar_url: String,

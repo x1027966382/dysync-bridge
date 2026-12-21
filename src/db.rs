@@ -1,4 +1,6 @@
+use crate::category::{author_majority, classify, TAXONOMY_VERSION};
 use crate::model::{type_name, UpstreamVideo, Video};
+use std::collections::HashMap;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,7 +30,8 @@ CREATE TABLE IF NOT EXISTS videos (
   duration_ms INTEGER, width INTEGER, height INTEGER,
   create_time INTEGER NOT NULL DEFAULT 0, sync_time INTEGER NOT NULL DEFAULT 0,
   playable INTEGER NOT NULL DEFAULT 1, deleted_at INTEGER, raw_json TEXT,
-  rand_key INTEGER NOT NULL DEFAULT 0
+  rand_key INTEGER NOT NULL DEFAULT 0,
+  category TEXT, category_source TEXT
 );
 CREATE TABLE IF NOT EXISTS authors (
   author_id TEXT PRIMARY KEY, name TEXT, avatar_url TEXT, avatar_path TEXT,
@@ -85,6 +88,9 @@ CREATE INDEX IF NOT EXISTS idx_videos_cate_rand ON videos(cate_id, rand_key) WHE
 CREATE INDEX IF NOT EXISTS idx_videos_type_playable ON videos(type) WHERE deleted_at IS NULL AND playable=1;
 CREATE INDEX IF NOT EXISTS idx_videos_no_cover ON videos(id)
   WHERE deleted_at IS NULL AND playable=1 AND (cover_url IS NULL OR cover_url='');
+CREATE INDEX IF NOT EXISTS idx_videos_category_sync ON videos(category, sync_time DESC) WHERE deleted_at IS NULL AND playable=1;
+CREATE INDEX IF NOT EXISTS idx_videos_category_rand ON videos(category, rand_key) WHERE deleted_at IS NULL AND playable=1;
+CREATE INDEX IF NOT EXISTS idx_videos_type_category_rand ON videos(type, category, rand_key) WHERE deleted_at IS NULL AND playable=1;
 CREATE INDEX IF NOT EXISTS idx_authors_count ON authors(video_count DESC);
 CREATE INDEX IF NOT EXISTS idx_authors_recent ON authors(last_sync_time DESC);
 "#;
@@ -134,6 +140,23 @@ impl Db {
         migrate(&conn)?;
         conn.execute_batch(INDEXES)?;
         backfill_rand_keys(&conn)?;
+        // Materialize style categories for pre-existing DBs (and after a
+        // taxonomy change) so /api/categories works before the next sync.
+        let cat_version: i64 = conn
+            .query_row("SELECT value FROM sync_state WHERE key='category_taxonomy_version'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if cat_version != TAXONOMY_VERSION {
+            recompute_categories_conn(&conn)?;
+            conn.execute(
+                "INSERT INTO sync_state(key,value) VALUES('category_taxonomy_version',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![TAXONOMY_VERSION.to_string()],
+            )?;
+        }
         let mut readers = Vec::new();
         for _ in 0..4 {
             let r = Connection::open_with_flags(
@@ -184,28 +207,41 @@ impl Db {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO videos(id,aweme_id,title,author_id,author_name,type,cate_id,tag1,tag2,tag3,
-                 cover_url,avatar_url,avatar_path,file_size,file_hash,resolution,create_time,sync_time,playable,deleted_at,raw_json,rand_key)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,NULL,?20,?21)
+                 cover_url,avatar_url,avatar_path,file_size,file_hash,resolution,create_time,sync_time,playable,deleted_at,raw_json,rand_key,
+                 category,category_source)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,NULL,?20,?21,?22,?23)
                  ON CONFLICT(id) DO UPDATE SET aweme_id=excluded.aweme_id,title=excluded.title,
                  author_id=excluded.author_id,author_name=excluded.author_name,type=excluded.type,
                  cate_id=excluded.cate_id,tag1=excluded.tag1,tag2=excluded.tag2,tag3=excluded.tag3,
                  cover_url=excluded.cover_url,avatar_url=excluded.avatar_url,avatar_path=excluded.avatar_path,file_size=excluded.file_size,
                  file_hash=excluded.file_hash,resolution=excluded.resolution,create_time=excluded.create_time,
-                 sync_time=excluded.sync_time,playable=excluded.playable,deleted_at=NULL,raw_json=excluded.raw_json
+                 sync_time=excluded.sync_time,playable=excluded.playable,deleted_at=NULL,raw_json=excluded.raw_json,
+                 category=CASE WHEN videos.title IS excluded.title AND videos.tag1 IS excluded.tag1
+                                AND videos.tag2 IS excluded.tag2 AND videos.tag3 IS excluded.tag3
+                               THEN videos.category ELSE excluded.category END,
+                 category_source=CASE WHEN videos.title IS excluded.title AND videos.tag1 IS excluded.tag1
+                                AND videos.tag2 IS excluded.tag2 AND videos.tag3 IS excluded.tag3
+                               THEN videos.category_source ELSE excluded.category_source END
                  WHERE videos.title IS NOT excluded.title OR videos.author_id IS NOT excluded.author_id
                     OR videos.author_name IS NOT excluded.author_name OR videos.type IS NOT excluded.type
                     OR videos.cate_id IS NOT excluded.cate_id OR videos.sync_time IS NOT excluded.sync_time
                     OR videos.playable IS NOT excluded.playable OR videos.deleted_at IS NOT NULL
                     OR videos.file_size IS NOT excluded.file_size OR videos.cover_url IS NOT excluded.cover_url
-                    OR videos.avatar_url IS NOT excluded.avatar_url OR videos.avatar_path IS NOT excluded.avatar_path",
+                    OR videos.avatar_url IS NOT excluded.avatar_url OR videos.avatar_path IS NOT excluded.avatar_path
+                    OR videos.tag1 IS NOT excluded.tag1 OR videos.tag2 IS NOT excluded.tag2
+                    OR videos.tag3 IS NOT excluded.tag3",
             )?;
             for v in items {
                 let tag = |i: usize| v.tags.get(i).cloned();
+                // Direct style classification for new/changed rows; the
+                // author-majority fill runs in recompute_categories().
+                let tag_refs: Vec<&str> = v.tags.iter().map(|t| t.as_str()).collect();
+                let category = classify(&v.title, &tag_refs);
                 changed += stmt.execute(params![
                     v.id, v.aweme_id, v.title, v.author_id, v.author, v.type_code, v.cate_id,
                     tag(0), tag(1), tag(2), v.cover_url, v.avatar_url, v.avatar_path, v.file_size, v.file_hash,
                     v.resolution, v.create_time, v.sync_time, v.playable as i64, v.raw_json,
-                    rand_key_for(&v.id)
+                    rand_key_for(&v.id), category, category.map(|_| "direct")
                 ])?;
             }
         }
@@ -266,6 +302,37 @@ impl Db {
             tracing::warn!(elapsed_ms = ms as u64, "slow rebuild_aggregates");
         }
         Ok(())
+    }
+
+    /// Recompute materialized style categories: direct classification from
+    /// tags/title, then author-majority fill for the rest. Full scan is
+    /// cheap at 56k rows; only differing rows are written. Called after
+    /// sync passes that changed anything (and once on taxonomy upgrade).
+    pub fn recompute_categories(&self) -> anyhow::Result<CategoryStats> {
+        let conn = self.writer.lock().unwrap();
+        recompute_categories_conn(&conn)
+    }
+
+    pub fn category_stats(&self) -> CategoryStats {
+        let conn = self.read();
+        category_stats_conn(&conn)
+    }
+
+    /// (style, count) for playable videos, count desc; uncategorized
+    /// rows are reported by the caller as 其他.
+    pub fn category_counts(&self) -> Vec<(String, i64)> {
+        let conn = self.read();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT category, COUNT(*) FROM videos
+             WHERE deleted_at IS NULL AND playable=1 AND category IS NOT NULL
+             GROUP BY category ORDER BY COUNT(*) DESC, category ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                out = rows.flatten().collect();
+            }
+        }
+        out
     }
 
     pub fn summary_cache(&self) -> std::collections::HashMap<String, i64> {
@@ -336,6 +403,111 @@ impl Db {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CategoryStats {
+    /// Playable, non-deleted videos (matches feed total).
+    pub total: i64,
+    /// Of those, with a materialized style category (direct or author vote).
+    pub categorized: i64,
+    /// Of those, carrying at least one official Douyin tag (tag1/2/3).
+    pub tag_covered: i64,
+}
+
+fn category_stats_conn(conn: &Connection) -> CategoryStats {
+    conn.query_row(
+        "SELECT COUNT(*),
+                COALESCE(SUM(category IS NOT NULL), 0),
+                COALESCE(SUM((tag1 IS NOT NULL AND tag1<>'') OR (tag2 IS NOT NULL AND tag2<>'')
+                             OR (tag3 IS NOT NULL AND tag3<>'')), 0)
+         FROM videos WHERE deleted_at IS NULL AND playable=1",
+        [],
+        |r| {
+            Ok(CategoryStats {
+                total: r.get(0)?,
+                categorized: r.get(1)?,
+                tag_covered: r.get(2)?,
+            })
+        },
+    )
+    .unwrap_or_default()
+}
+
+fn recompute_categories_conn(conn: &Connection) -> anyhow::Result<CategoryStats> {
+    let started = std::time::Instant::now();
+    struct Row {
+        id: String,
+        author_id: String,
+        direct: Option<&'static str>,
+        current: Option<String>,
+        current_source: Option<String>,
+    }
+    let rows: Vec<Row> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, author_id, title, tag1, tag2, tag3, category, category_source
+             FROM videos WHERE deleted_at IS NULL",
+        )?;
+        let mapped = stmt.query_map([], |r| {
+            let title: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let tags: Vec<String> = [3usize, 4, 5]
+                .iter()
+                .filter_map(|i| r.get::<_, Option<String>>(*i).ok().flatten())
+                .filter(|t| !t.is_empty())
+                .collect();
+            let tag_refs: Vec<&str> = tags.iter().map(|t| t.as_str()).collect();
+            Ok(Row {
+                id: r.get(0)?,
+                author_id: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                direct: classify(&title, &tag_refs),
+                current: r.get(6)?,
+                current_source: r.get(7)?,
+            })
+        })?;
+        mapped.flatten().collect()
+    };
+    // Author-majority vote from directly-categorized videos only.
+    let mut per_author: HashMap<&str, HashMap<&'static str, i64>> = HashMap::new();
+    for row in &rows {
+        if let (Some(style), false) = (row.direct, row.author_id.is_empty()) {
+            *per_author.entry(row.author_id.as_str()).or_default().entry(style).or_default() += 1;
+        }
+    }
+    let author_style: HashMap<&str, &'static str> = per_author
+        .iter()
+        .filter_map(|(author, counts)| {
+            author_majority(counts.iter().map(|(s, n)| (*s, *n))).map(|s| (*author, s))
+        })
+        .collect();
+
+    let tx = conn.unchecked_transaction()?;
+    let mut updated = 0usize;
+    {
+        let mut stmt = tx.prepare("UPDATE videos SET category=?1, category_source=?2 WHERE id=?3")?;
+        for row in &rows {
+            let (category, source): (Option<&str>, Option<&str>) = match row.direct {
+                Some(style) => (Some(style), Some("direct")),
+                None => match author_style.get(row.author_id.as_str()) {
+                    Some(style) => (Some(style), Some("author")),
+                    None => (None, None),
+                },
+            };
+            if row.current.as_deref() != category || row.current_source.as_deref() != source {
+                updated += stmt.execute(params![category, source, row.id])?;
+            }
+        }
+    }
+    tx.commit()?;
+    let stats = category_stats_conn(conn);
+    tracing::info!(
+        updated,
+        total = stats.total,
+        categorized = stats.categorized,
+        tag_covered = stats.tag_covered,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "recomputed style categories"
+    );
+    Ok(stats)
+}
+
 fn migrate(conn: &Connection) -> anyhow::Result<()> {
     let has_col = |table: &str, col: &str| -> anyhow::Result<bool> {
         let n: i64 = conn.query_row(
@@ -354,6 +526,13 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
     }
     if !has_col("authors", "avatar_path")? {
         conn.execute("ALTER TABLE authors ADD COLUMN avatar_path TEXT", [])?;
+    }
+    // Materialized style category (see category.rs).
+    if !has_col("videos", "category")? {
+        conn.execute("ALTER TABLE videos ADD COLUMN category TEXT", [])?;
+    }
+    if !has_col("videos", "category_source")? {
+        conn.execute("ALTER TABLE videos ADD COLUMN category_source TEXT", [])?;
     }
     Ok(())
 }
@@ -404,6 +583,12 @@ pub fn row_to_video(row: &rusqlite::Row) -> rusqlite::Result<Video> {
         type_code: code,
         cate_id: row.get("cate_id")?,
         cate_name: row.get("cate_name").unwrap_or(None),
+        category: row
+            .get::<_, Option<String>>("category")
+            .ok()
+            .flatten()
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| crate::category::OTHER.to_string()),
         tags,
         file_size: row.get("file_size")?,
         file_hash: row.get("file_hash")?,

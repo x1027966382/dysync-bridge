@@ -49,7 +49,8 @@ App 里把服务器地址改成 `http://<NAS地址>:10202`，用 `ADMIN_USER/ADM
 |---|---|
 | `GET /api/health` | 健康检查（免鉴权）：版本、上游状态、视频总数 |
 | `POST /api/auth/login` | `{username,password}` → `{token,expiresAt,userName}`，token 有效期 30 天 |
-| `GET /api/feed` | 信息流。参数：`type=all\|favorite\|collect\|follow\|custom\|mix\|series`、`cateId`、`authorId`、`keyword`（标题/博主/标签全文搜索）、`order=random\|latest\|oldest`、`seed`（随机种子，翻页传同一种子不重不漏）、`page`、`pageSize`（≤60） |
+| `GET /api/feed` | 信息流。参数：`type=all\|favorite\|collect\|follow\|custom\|mix\|series`、`cateId`、`authorId`、`keyword`（标题/博主/标签全文搜索）、`category`（风格分类，见下，可与其它参数组合）、`order=random\|latest\|oldest`、`seed`（随机种子，翻页传同一种子不重不漏）、`page`、`pageSize`（≤60） |
+| `GET /api/categories` | 风格分类聚合：`{items:[{name,count}], total, categorized}`，按 count 降序，仅 count>0；未分类计入「其他」 |
 | `GET /api/summary` | 各分类准确计数 + 博主数 + 收藏夹/合集/短剧列表（带计数） |
 | `GET /api/authors` | 博主列表：`keyword`、`page`、`pageSize`、`sort=count\|recent` |
 | `GET /api/video/{id}` | 视频详情 |
@@ -66,7 +67,7 @@ feed 条目示例：
 {
   "id": "2102552555455557632", "title": "...", "authorId": "...", "author": "...",
   "type": "follow", "typeName": "关注", "typeCode": 3,
-  "cateId": null, "cateName": null, "tags": ["美食"],
+  "cateId": null, "cateName": null, "category": "美食", "tags": ["美食"],
   "coverUrl": "/api/video/2102552555455557632/cover",
   "avatarUrl": "/api/video/2102552555455557632/avatar",
   "playUrl": "/api/video/2102552555455557632/play",
@@ -111,6 +112,18 @@ DysyncApp ──▶ dysync-bridge (axum + SQLite) ──▶ 抖小云旧版 :101
   → 上游头像接口（新版抖小云）。后台按 `AVATAR_BACKFILL_PER_MIN` 速率补齐全部博主
   （同步期间暂停），失败记录在 `avatar_state` 表退避重试；`avatars` 字段给出计数。
   升级后旧库自动加列，头像路径在下一次同步（增量/全量）时补齐。
+- 风格分类（A+B）：抖音官方三级标签（tag1/2/3）为最强信号，细标签权重高于粗标签
+  （生活/美食 → 美食）；再用标题话题（#hashtag）与标题关键词映射到风格词表：
+  萌宠 / 汽车 / 游戏 / 舞蹈 / 美食 / 体育 / 旅行 / 科技 / 时尚 / 颜值 / 音乐 / 影视 /
+  搞笑 / 情感 / 知识 / 日常（如人文社科/历史/财经/军事 → 知识，动漫/短剧 → 影视，
+  三农/亲子/职场 → 日常，明星/变装 → 颜值，穿搭/美妆 → 时尚）。分类物化在
+  `videos.category` 列：新/变更行在同步 upsert 时直接分类，同步后重算并用
+  博主多数投票补齐无信号条目（博主已分类 ≥5 条且某风格占比 ≥70%）；
+  仍无分类的归入「其他」。`GET /api/categories` 给各风格计数，
+  `GET /api/feed?category=舞蹈` 按风格筛选（可与 type/authorId/keyword/order 组合），
+  feed 条目带 `category` 字段。`/api/health` 的 `categories` 字段给出
+  total/categorized/uncategorized 及官方标签覆盖率（tagCovered/tagCoverage）。
+  旧库升级自动加列并回填分类，无需手动迁移。
 - 鉴权：中间层自有 JWT（HS256），与抖小云凭据解耦，App 拿不到抖小云密码。
 - 资源：空闲内存 <50MB，单容器，数据在 `/data` 卷。
 

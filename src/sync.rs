@@ -180,9 +180,14 @@ impl Syncer {
         // incremental syncs); it is the most expensive write-side step.
         if total_changed > 0 || deleted > 0 || full {
             let db = self.db.clone();
-            tokio::task::spawn_blocking(move || db.rebuild_aggregates())
-                .await
-                .map_err(|e| anyhow::anyhow!(e))??;
+            tokio::task::spawn_blocking(move || {
+                // Style categories first (author vote may shift with new
+                // rows), then authors/summary aggregates.
+                db.recompute_categories()?;
+                db.rebuild_aggregates()
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!(e))??;
         }
         self.db.set_state("watermark_sync_time", &max_sync.to_string());
         self.status.write().unwrap().watermark_sync_time = max_sync;
