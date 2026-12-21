@@ -56,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    api::purge_poisoned_image_cache(&cfg.data_dir).await;
     let state = AppState { cfg: cfg.clone(), db, upstream, syncer };
     let app = api::router(state);
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;

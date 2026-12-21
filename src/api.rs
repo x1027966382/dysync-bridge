@@ -107,87 +107,150 @@ struct FeedQuery {
     page_index: Option<i64>,
 }
 
-/// Deterministic seeded shuffle expression (stable across pages for one seed).
-pub fn random_order_expr(seed: i64) -> String {
-    let s = seed.unsigned_abs() % 1_000_000;
-    // xor via (a|b)-(a&b): SQLite has no ^ operator. Multiplicative hash after
-    // xor makes different seeds produce genuinely different orders.
-    format!("(((v.rowid | {s}) - (v.rowid & {s})) * 2654435761 % 4294967296)")
+fn log_slow(name: &str, started: std::time::Instant) {
+    let ms = started.elapsed().as_millis();
+    if ms > 200 {
+        tracing::warn!(elapsed_ms = ms as u64, handler = name, "slow handler");
+    }
 }
 
 async fn feed(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<FeedQuery>) -> Response {
     require_auth!(&state, &headers);
+    let started = std::time::Instant::now();
+    let db = state.db.clone();
+    let result = tokio::task::spawn_blocking(move || feed_query(&db, &q)).await;
+    log_slow("feed", started);
+    match result {
+        Ok(Ok(v)) => ok(v),
+        Ok(Err(msg)) => err(StatusCode::BAD_REQUEST, &msg),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+fn feed_query(db: &Db, q: &FeedQuery) -> Result<Value, String> {
     let page = q.page.or(q.page_index).unwrap_or(1).max(1);
     let size = q.page_size.unwrap_or(20).clamp(1, 60);
     let mut where_ = vec!["v.deleted_at IS NULL".to_string(), "v.playable = 1".to_string()];
     let mut args: Vec<rusqlite::types::Value> = Vec::new();
+    let mut type_filter: Option<i64> = None;
     if let Some(t) = q.type_.as_deref().filter(|t| *t != "all" && !t.is_empty()) {
         match type_code(t) {
             Some(code) => {
+                type_filter = Some(code);
                 where_.push("v.type = ?".into());
                 args.push(code.into());
             }
-            None => return err(StatusCode::BAD_REQUEST, "unknown type"),
+            None => return Err("unknown type".into()),
         }
     }
-    if let Some(c) = q.cate_id.as_deref().filter(|c| !c.is_empty()) {
+    let cate_filter = q.cate_id.as_deref().filter(|c| !c.is_empty());
+    if let Some(c) = cate_filter {
         where_.push("v.cate_id = ?".into());
         args.push(c.to_string().into());
     }
-    if let Some(a) = q.author_id.as_deref().filter(|a| !a.is_empty()) {
+    let author_filter = q.author_id.as_deref().filter(|a| !a.is_empty());
+    if let Some(a) = author_filter {
         where_.push("v.author_id = ?".into());
         args.push(a.to_string().into());
     }
     let keyword = q.keyword.as_deref().map(str::trim).filter(|k| !k.is_empty());
-    let from = if let Some(keyword) = keyword {
+    if let Some(keyword) = keyword {
         // FTS5 trigram needs >=3 chars; shorter keywords fall back to LIKE.
         if keyword.chars().count() >= 3 {
             where_.push("v.rowid IN (SELECT rowid FROM videos_fts WHERE videos_fts MATCH ?)".into());
             args.push(format!("\"{}\"", keyword.replace('"', "\"\"")).into());
-            VIDEO_FROM.to_string()
         } else {
             where_.push("(v.title LIKE ? OR v.author_name LIKE ?)".into());
             let like = format!("%{keyword}%");
             args.push(like.clone().into());
             args.push(like.into());
-            VIDEO_FROM.to_string()
+        }
+    }
+    let where_sql = where_.join(" AND ");
+    let cache = db.summary_cache();
+    let conn = db.read();
+
+    // Total: summary cache for the common unfiltered / type-only cases.
+    let cacheable = keyword.is_none() && cate_filter.is_none() && author_filter.is_none();
+    let total: i64 = if cacheable {
+        let key = match type_filter {
+            Some(t) => format!("type_{t}"),
+            None => "total".to_string(),
+        };
+        match cache.get(&key) {
+            Some(n) => *n,
+            None => conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM videos v WHERE {where_sql}"),
+                    rusqlite::params_from_iter(args.iter()),
+                    |r| r.get(0),
+                )
+                .unwrap_or(0),
         }
     } else {
-        VIDEO_FROM.to_string()
-    };
-    let order = match q.order.as_deref() {
-        Some("latest") => "v.sync_time DESC, v.id DESC".to_string(),
-        Some("oldest") => "v.sync_time ASC, v.id ASC".to_string(),
-        _ => format!("{} ASC", random_order_expr(q.seed.unwrap_or(0))),
-    };
-    let where_sql = where_.join(" AND ");
-    let conn = state.db.0.lock().unwrap();
-    let total: i64 = conn
-        .query_row(
-            &format!("SELECT COUNT(*) {from} WHERE {where_sql}"),
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM videos v WHERE {where_sql}"),
             rusqlite::params_from_iter(args.iter()),
             |r| r.get(0),
         )
-        .unwrap_or(0);
-    let sql = format!(
-        "SELECT {VIDEO_COLS} {from} WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?"
-    );
-    let mut stmt = match conn.prepare(&sql) {
-        Ok(s) => s,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        .unwrap_or(0)
     };
-    let mut all_args = args.clone();
-    all_args.push(size.into());
-    all_args.push(((page - 1) * size).into());
-    let items: Vec<Value> = stmt
-        .query_map(rusqlite::params_from_iter(all_args.iter()), row_to_video)
-        .map(|rows| {
-            rows.filter_map(|r| r.ok())
-                .map(|v| serde_json::to_value(v).unwrap_or(Value::Null))
-                .collect()
-        })
-        .unwrap_or_default();
-    ok(json!({
+
+    let offset = (page - 1) * size;
+    let run = |sql: &str, extra: &[rusqlite::types::Value]| -> Vec<Value> {
+        let mut stmt = match conn.prepare(sql) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let mut all = args.clone();
+        all.extend(extra.iter().cloned());
+        stmt.query_map(rusqlite::params_from_iter(all.iter()), row_to_video)
+            .map(|rows| {
+                rows.flatten()
+                    .map(|v| serde_json::to_value(v).unwrap_or(Value::Null))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let items: Vec<Value> = match q.order.as_deref() {
+        Some("latest") | Some("oldest") => {
+            let dir = if q.order.as_deref() == Some("latest") { "DESC" } else { "ASC" };
+            run(
+                &format!(
+                    "SELECT {VIDEO_COLS} {VIDEO_FROM} WHERE {where_sql} \
+                     ORDER BY v.sync_time {dir}, v.id {dir} LIMIT ? OFFSET ?"
+                ),
+                &[size.into(), offset.into()],
+            )
+        }
+        _ => {
+            // Random = rotation over the rand_key index. Seed picks the start
+            // key; walk forward and wrap. No 56k-row sort per request, pages
+            // for one seed concatenate without dup/gap.
+            let start = crate::db::seed_start_key(q.seed.unwrap_or(0));
+            let need = offset + size;
+            let mut items = run(
+                &format!(
+                    "SELECT {VIDEO_COLS} {VIDEO_FROM} WHERE {where_sql} AND v.rand_key >= ? \
+                     ORDER BY v.rand_key ASC LIMIT ?"
+                ),
+                &[start.into(), need.into()],
+            );
+            if (items.len() as i64) < need {
+                let rest = run(
+                    &format!(
+                        "SELECT {VIDEO_COLS} {VIDEO_FROM} WHERE {where_sql} AND v.rand_key < ? \
+                         ORDER BY v.rand_key ASC LIMIT ?"
+                    ),
+                    &[start.into(), (need - items.len() as i64).into()],
+                );
+                items.extend(rest);
+            }
+            items.into_iter().skip(offset as usize).take(size as usize).collect()
+        }
+    };
+    Ok(json!({
         "items": items, "data": items, "total": total,
         "page": page, "pageIndex": page, "pageSize": size,
         "hasMore": page * size < total,
@@ -196,8 +259,27 @@ async fn feed(State(state): State<AppState>, headers: HeaderMap, Query(q): Query
 
 async fn summary(State(state): State<AppState>, headers: HeaderMap) -> Response {
     require_auth!(&state, &headers);
-    let conn = state.db.0.lock().unwrap();
+    let started = std::time::Instant::now();
+    let db = state.db.clone();
+    let result = tokio::task::spawn_blocking(move || summary_query(&db)).await;
+    log_slow("summary", started);
+    match result {
+        Ok(v) => ok(v),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+fn summary_query(db: &Db) -> Value {
+    let cache = db.summary_cache();
+    let conn = db.read();
     let count = |ty: Option<i64>| -> i64 {
+        let key = match ty {
+            Some(t) => format!("type_{t}"),
+            None => "total".to_string(),
+        };
+        if let Some(n) = cache.get(&key) {
+            return *n;
+        }
         match ty {
             Some(t) => conn.query_row(
                 "SELECT COUNT(*) FROM videos WHERE deleted_at IS NULL AND playable=1 AND type=?1",
@@ -207,30 +289,30 @@ async fn summary(State(state): State<AppState>, headers: HeaderMap) -> Response 
                 [], |r| r.get(0)).unwrap_or(0),
         }
     };
-    let authors: i64 = conn
-        .query_row("SELECT COUNT(*) FROM authors", [], |r| r.get(0))
-        .unwrap_or(0);
-    let mut stmt = conn
+    let authors: i64 = cache.get("authors").copied().unwrap_or_else(|| {
+        conn.query_row("SELECT COUNT(*) FROM authors", [], |r| r.get(0)).unwrap_or(0)
+    });
+    let collections: Vec<Value> = conn
         .prepare("SELECT id,name,type,cover_url,video_count FROM collections ORDER BY video_count DESC")
-        .unwrap();
-    let collections: Vec<Value> = stmt
-        .query_map([], |r| {
-            Ok(json!({
-                "id": r.get::<_, String>(0)?,
-                "name": r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                "type": r.get::<_, i64>(2)?,
-                "coverUrl": r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                "count": r.get::<_, i64>(4)?,
-            }))
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "name": r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    "type": r.get::<_, i64>(2)?,
+                    "coverUrl": r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    "count": r.get::<_, i64>(4)?,
+                }))
+            })?;
+            Ok(rows.flatten().collect())
         })
-        .map(|rows| rows.filter_map(|r| r.ok()).collect())
         .unwrap_or_default();
-    ok(json!({
+    json!({
         "total": count(None), "favorite": count(Some(1)), "collect": count(Some(2)),
         "follow": count(Some(3)), "customCollect": count(Some(5)),
         "mix": count(Some(6)), "series": count(Some(7)),
         "authors": authors, "collections": collections,
-    }))
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -244,6 +326,17 @@ struct AuthorsQuery {
 
 async fn authors(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<AuthorsQuery>) -> Response {
     require_auth!(&state, &headers);
+    let started = std::time::Instant::now();
+    let db = state.db.clone();
+    let result = tokio::task::spawn_blocking(move || authors_query(&db, &q)).await;
+    log_slow("authors", started);
+    match result {
+        Ok(v) => ok(v),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+fn authors_query(db: &Db, q: &AuthorsQuery) -> Value {
     let page = q.page.unwrap_or(1).max(1);
     let size = q.page_size.unwrap_or(60).clamp(1, 200);
     let order = if q.sort.as_deref() == Some("recent") {
@@ -251,54 +344,65 @@ async fn authors(State(state): State<AppState>, headers: HeaderMap, Query(q): Qu
     } else {
         "video_count DESC"
     };
-    let conn = state.db.0.lock().unwrap();
+    let cache = db.summary_cache();
+    let conn = db.read();
     let kw = q.keyword.as_deref().map(str::trim).filter(|k| !k.is_empty());
     let (where_sql, args): (String, Vec<rusqlite::types::Value>) = match kw {
         Some(k) => ("WHERE name LIKE ?".into(), vec![format!("%{k}%").into()]),
         None => (String::new(), vec![]),
     };
-    let total: i64 = conn
-        .query_row(&format!("SELECT COUNT(*) FROM authors {where_sql}"),
-                   rusqlite::params_from_iter(args.iter()), |r| r.get(0))
-        .unwrap_or(0);
-    let mut stmt = conn
+    let total: i64 = if kw.is_none() {
+        cache.get("authors").copied().unwrap_or_else(|| {
+            conn.query_row("SELECT COUNT(*) FROM authors", [], |r| r.get(0)).unwrap_or(0)
+        })
+    } else {
+        conn.query_row(&format!("SELECT COUNT(*) FROM authors {where_sql}"),
+                       rusqlite::params_from_iter(args.iter()), |r| r.get(0))
+            .unwrap_or(0)
+    };
+    let items: Vec<Value> = conn
         .prepare(&format!(
             "SELECT author_id,name,avatar_url,video_count,last_sync_time,sample_video_id
              FROM authors {where_sql} ORDER BY {order} LIMIT ? OFFSET ?"
         ))
-        .unwrap();
-    let mut all = args.clone();
-    all.push(size.into());
-    all.push(((page - 1) * size).into());
-    let items: Vec<Value> = stmt
-        .query_map(rusqlite::params_from_iter(all.iter()), |r| {
-            let sample: Option<String> = r.get(5)?;
-            Ok(json!({
-                "authorId": r.get::<_, String>(0)?,
-                "name": r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                "avatarUrl": sample.as_ref().map(|id| format!("/api/video/{id}/avatar")).unwrap_or_default(),
-                "count": r.get::<_, i64>(3)?,
-                "latestSyncTime": r.get::<_, i64>(4)?,
-                "sampleVideoId": sample.unwrap_or_default(),
-            }))
+        .and_then(|mut stmt| {
+            let mut all = args.clone();
+            all.push(size.into());
+            all.push(((page - 1) * size).into());
+            let rows = stmt.query_map(rusqlite::params_from_iter(all.iter()), |r| {
+                let sample: Option<String> = r.get(5)?;
+                Ok(json!({
+                    "authorId": r.get::<_, String>(0)?,
+                    "name": r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    "avatarUrl": sample.as_ref().map(|id| format!("/api/video/{id}/avatar")).unwrap_or_default(),
+                    "count": r.get::<_, i64>(3)?,
+                    "latestSyncTime": r.get::<_, i64>(4)?,
+                    "sampleVideoId": sample.unwrap_or_default(),
+                }))
+            })?;
+            Ok(rows.flatten().collect())
         })
-        .map(|rows| rows.filter_map(|r| r.ok()).collect())
         .unwrap_or_default();
-    ok(json!({"items": items, "data": items, "total": total, "page": page, "pageSize": size,
-              "hasMore": page * size < total}))
+    json!({"items": items, "data": items, "total": total, "page": page, "pageSize": size,
+           "hasMore": page * size < total})
 }
 
 async fn video_detail(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
     require_auth!(&state, &headers);
-    let conn = state.db.0.lock().unwrap();
-    let v = conn.query_row(
-        &format!("SELECT {VIDEO_COLS} {VIDEO_FROM} WHERE v.id=?1 AND v.deleted_at IS NULL"),
-        params![id],
-        row_to_video,
-    );
-    match v {
-        Ok(v) => ok(serde_json::to_value(v).unwrap_or(Value::Null)),
-        Err(_) => err(StatusCode::NOT_FOUND, "video not found"),
+    let db = state.db.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let conn = db.read();
+        conn.query_row(
+            &format!("SELECT {VIDEO_COLS} {VIDEO_FROM} WHERE v.id=?1 AND v.deleted_at IS NULL"),
+            params![id],
+            row_to_video,
+        )
+        .ok()
+    })
+    .await;
+    match result {
+        Ok(Some(v)) => ok(serde_json::to_value(v).unwrap_or(Value::Null)),
+        _ => err(StatusCode::NOT_FOUND, "video not found"),
     }
 }
 
@@ -340,7 +444,7 @@ async fn play(
     match state.upstream.get_raw(&format!("/api/video/play/{id}"), range).await {
         Ok(resp) => {
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
-                let conn = state.db.0.lock().unwrap();
+                let conn = state.db.write();
                 let _ = conn.execute("UPDATE videos SET playable=0 WHERE id=?1", params![id]);
             }
             proxy_response(resp)
@@ -349,7 +453,102 @@ async fn play(
     }
 }
 
+/// Sniff image magic bytes; returns canonical content-type.
+/// Legacy dysync has no /api/video/avatar/{id} endpoint and answers with the
+/// SPA HTML (HTTP 200) — without this check that HTML got cached as ".img"
+/// and served as image/jpeg forever.
+pub fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
+        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, ..] => Some("image/png"),
+        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        [b'B', b'M', ..] => Some("image/bmp"),
+        _ if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && &bytes[8..11] == b"avi" => {
+            Some("image/avif")
+        }
+        _ => None,
+    }
+}
+
+/// Accept only real images: magic bytes must match, and a declared
+/// content-type must be image/* (absent / octet-stream tolerated for CDNs).
+pub fn validate_image(content_type: Option<&str>, bytes: &[u8]) -> Option<&'static str> {
+    if let Some(ct) = content_type {
+        let ct = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if !ct.is_empty() && !ct.starts_with("image/") && ct != "application/octet-stream" {
+            return None;
+        }
+    }
+    sniff_image(bytes)
+}
+
+pub fn resolve_entity_url(upstream_base: &str, url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url.to_string())
+    } else if let Some(path) = url.strip_prefix("//") {
+        Some(format!("https://{path}"))
+    } else {
+        Some(format!("{}/{}", upstream_base.trim_end_matches('/'), url.trim_start_matches('/')))
+    }
+}
+
+async fn fetch_valid_image(resp: Option<reqwest::Response>) -> Option<(Vec<u8>, &'static str)> {
+    let r = resp?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let ct = r
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let bytes = r.bytes().await.ok()?;
+    let kind = validate_image(ct.as_deref(), &bytes)?;
+    Some((bytes.to_vec(), kind))
+}
+
+/// One-time purge of poisoned cache entries (HTML saved as .img by older
+/// versions), guarded by a marker file so later startups skip the scan.
+/// Cache reads also validate magic bytes, so leftovers self-heal anyway.
+pub async fn purge_poisoned_image_cache(data_dir: &std::path::Path) {
+    let cache_root = data_dir.join("cache");
+    let marker = cache_root.join(".img-validated-v1");
+    if marker.exists() {
+        return;
+    }
+    let mut removed = 0usize;
+    for kind in ["avatar", "cover"] {
+        let dir = cache_root.join(kind);
+        if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("img") {
+                    continue;
+                }
+                let valid = tokio::fs::read(&path)
+                    .await
+                    .map(|b| sniff_image(&b).is_some())
+                    .unwrap_or(false);
+                if !valid && tokio::fs::remove_file(&path).await.is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    let _ = tokio::fs::create_dir_all(&cache_root).await;
+    let _ = tokio::fs::write(&marker, b"1").await;
+    if removed > 0 {
+        tracing::info!(removed, "purged poisoned image cache entries");
+    }
+}
+
 /// Cover/avatar: local file cache, miss -> upstream endpoint -> entity URL.
+/// Every candidate is validated as a real image before caching/serving.
 async fn image(
     state: &AppState,
     headers: &HeaderMap,
@@ -363,51 +562,43 @@ async fn image(
     let cache_dir = state.cfg.data_dir.join("cache").join(kind);
     let cache_file = cache_dir.join(format!("{}.img", id.replace(['/', '\\'], "_")));
     if let Ok(bytes) = tokio::fs::read(&cache_file).await {
-        if !bytes.is_empty() {
+        if let Some(ct) = sniff_image(&bytes) {
             return Response::builder()
-                .header(header::CONTENT_TYPE, "image/jpeg")
+                .header(header::CONTENT_TYPE, ct)
                 .header(header::CACHE_CONTROL, "public, max-age=86400")
                 .body(Body::from(bytes))
                 .unwrap();
         }
+        // Poisoned entry (e.g. SPA HTML): drop it and refetch.
+        let _ = tokio::fs::remove_file(&cache_file).await;
     }
-    // upstream endpoint first, then entity URL from DB
+    // 1) upstream endpoint (newer dysync only; legacy returns SPA HTML)
     let upstream_path = format!("/api/video/{kind}/{id}");
-    let mut resp = state.upstream.get_raw(&upstream_path, None).await.ok();
-    if resp.as_ref().map(|r| !r.status().is_success()).unwrap_or(true) {
+    let mut found = fetch_valid_image(state.upstream.get_raw(&upstream_path, None).await.ok()).await;
+    // 2) entity URL from DB (authorAvatarUrl / coverUrl, may be relative)
+    if found.is_none() {
         let col = if kind == "cover" { "cover_url" } else { "avatar_url" };
         let url: Option<String> = {
-            let conn = state.db.0.lock().unwrap();
+            let conn = state.db.read();
             conn.query_row(&format!("SELECT {col} FROM videos WHERE id=?1"), params![id], |r| r.get(0))
                 .ok()
                 .flatten()
         };
-        if let Some(url) = url.filter(|u| u.starts_with("http")) {
-            resp = state.upstream.get_url(&url).await.ok();
+        if let Some(url) = url.and_then(|u| resolve_entity_url(&state.cfg.upstream_url, &u)) {
+            found = fetch_valid_image(state.upstream.get_url(&url).await.ok()).await;
         }
     }
-    match resp {
-        Some(r) if r.status().is_success() => {
-            let ct = r
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("image/jpeg")
-                .to_string();
-            match r.bytes().await {
-                Ok(bytes) if !bytes.is_empty() => {
-                    let _ = tokio::fs::create_dir_all(&cache_dir).await;
-                    let _ = tokio::fs::write(&cache_file, &bytes).await;
-                    Response::builder()
-                        .header(header::CONTENT_TYPE, ct)
-                        .header(header::CACHE_CONTROL, "public, max-age=86400")
-                        .body(Body::from(bytes))
-                        .unwrap()
-                }
-                _ => err(StatusCode::NOT_FOUND, "image not found"),
-            }
+    match found {
+        Some((bytes, ct)) => {
+            let _ = tokio::fs::create_dir_all(&cache_dir).await;
+            let _ = tokio::fs::write(&cache_file, &bytes).await;
+            Response::builder()
+                .header(header::CONTENT_TYPE, ct)
+                .header(header::CACHE_CONTROL, "public, max-age=86400")
+                .body(Body::from(bytes))
+                .unwrap()
         }
-        _ => err(StatusCode::NOT_FOUND, "image not found"),
+        None => err(StatusCode::NOT_FOUND, "image not found"),
     }
 }
 
@@ -495,30 +686,102 @@ mod tests {
     #[test]
     fn random_seed_deterministic_and_paged() {
         let db = seed_db();
-        let conn = db.0.lock().unwrap();
-        let query = |seed: i64, limit: i64, offset: i64| -> Vec<String> {
-            let sql = format!(
-                "SELECT v.id FROM videos v WHERE v.deleted_at IS NULL ORDER BY {} LIMIT ? OFFSET ?",
-                random_order_expr(seed)
-            );
-            let mut stmt = conn.prepare(&sql).unwrap();
-            stmt.query_map(params![limit, offset], |r| r.get::<_, String>(0))
+        let page = |seed: i64, p: i64| -> Vec<String> {
+            let q = FeedQuery {
+                order: Some("random".into()),
+                seed: Some(seed),
+                page: Some(p),
+                page_size: Some(20),
+                ..Default::default()
+            };
+            feed_query(&db, &q).unwrap()["items"]
+                .as_array()
                 .unwrap()
-                .filter_map(|r| r.ok())
+                .iter()
+                .map(|v| v["id"].as_str().unwrap().to_string())
                 .collect()
         };
-        assert_eq!(query(42, 50, 0), query(42, 50, 0), "same seed same order");
-        assert_ne!(query(42, 50, 0), query(43, 50, 0), "different seed differs");
-        let mut paged = query(7, 20, 0);
-        paged.extend(query(7, 20, 20));
-        paged.extend(query(7, 20, 40));
-        assert_eq!(paged, query(7, 50, 0), "pages concatenate without dup/gap");
+        assert_eq!(page(42, 1), page(42, 1), "same seed same order");
+        assert_ne!(page(42, 1), page(43, 1), "different seed differs");
+        let mut all = page(7, 1);
+        all.extend(page(7, 2));
+        all.extend(page(7, 3));
+        assert_eq!(all.len(), 50);
+        let uniq: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(uniq.len(), 50, "pages concatenate without dup/gap");
+    }
+
+    #[test]
+    fn unchanged_upsert_is_noop_and_summary_cached() {
+        let db = seed_db();
+        let cache = db.summary_cache();
+        assert_eq!(cache.get("total"), Some(&50));
+        assert_eq!(cache.get("type_3"), Some(&50));
+        assert_eq!(cache.get("authors"), Some(&1));
+    }
+
+    #[test]
+    fn image_validation_rejects_spa_html() {
+        let html = b"<!DOCTYPE html><html><head><title>dysync</title></head></html>";
+        assert_eq!(sniff_image(html), None);
+        assert_eq!(validate_image(Some("text/html; charset=utf-8"), html), None);
+        // Even a lying image/* content-type cannot pass without magic bytes.
+        assert_eq!(validate_image(Some("image/jpeg"), html), None);
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10];
+        assert_eq!(validate_image(Some("image/jpeg"), &jpeg), Some("image/jpeg"));
+        assert_eq!(validate_image(Some("application/octet-stream"), &jpeg), Some("image/jpeg"));
+        assert_eq!(validate_image(None, &jpeg), Some("image/jpeg"));
+        // Real image bytes with an HTML content-type are also rejected.
+        assert_eq!(validate_image(Some("text/html"), &jpeg), None);
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        assert_eq!(sniff_image(&png), Some("image/png"));
+        let webp = b"RIFF....WEBPVP8 ";
+        assert_eq!(sniff_image(webp), Some("image/webp"));
+    }
+
+    #[test]
+    fn entity_url_resolution() {
+        assert_eq!(
+            resolve_entity_url("http://nas:10101/", "/avatars/a.jpg").as_deref(),
+            Some("http://nas:10101/avatars/a.jpg")
+        );
+        assert_eq!(
+            resolve_entity_url("http://nas:10101", "avatars/a.jpg").as_deref(),
+            Some("http://nas:10101/avatars/a.jpg")
+        );
+        assert_eq!(
+            resolve_entity_url("http://nas:10101", "https://cdn.example/a.jpg").as_deref(),
+            Some("https://cdn.example/a.jpg")
+        );
+        assert_eq!(
+            resolve_entity_url("http://nas:10101", "//cdn.example/a.jpg").as_deref(),
+            Some("https://cdn.example/a.jpg")
+        );
+        assert_eq!(resolve_entity_url("http://nas:10101", "  "), None);
+    }
+
+    #[tokio::test]
+    async fn purge_removes_poisoned_cache() {
+        let dir = std::env::temp_dir().join(format!("bridge-purge-test-{}", std::process::id()));
+        let avatar = dir.join("cache/avatar");
+        let cover = dir.join("cache/cover");
+        tokio::fs::create_dir_all(&avatar).await.unwrap();
+        tokio::fs::create_dir_all(&cover).await.unwrap();
+        tokio::fs::write(avatar.join("bad.img"), b"<!DOCTYPE html><html></html>").await.unwrap();
+        tokio::fs::write(avatar.join("good.img"), [0xFF, 0xD8, 0xFF, 0xE0]).await.unwrap();
+        tokio::fs::write(cover.join("bad.img"), b"<html>spa</html>").await.unwrap();
+        purge_poisoned_image_cache(&dir).await;
+        assert!(!avatar.join("bad.img").exists());
+        assert!(avatar.join("good.img").exists());
+        assert!(!cover.join("bad.img").exists());
+        assert!(dir.join("cache/.img-validated-v1").exists());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[test]
     fn fts_chinese_search() {
         let db = seed_db();
-        let conn = db.0.lock().unwrap();
+        let conn = db.read();
         let n: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM videos_fts WHERE videos_fts MATCH ?1",

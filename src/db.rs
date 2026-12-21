@@ -1,12 +1,23 @@
 use crate::model::{type_name, UpstreamVideo, Video};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
-pub struct Db(pub Mutex<Connection>);
+/// Read/write separated SQLite access.
+///
+/// One writer connection (sync, aggregates) plus a small pool of read-only
+/// connections. With WAL, readers never block behind the writer, so a full
+/// sync (thousands of upserts + aggregate rebuild) cannot starve feed /
+/// summary / authors requests the way a single shared Mutex did (first-login
+/// requests waited ~27s behind sync writes on the NAS).
+pub struct Db {
+    writer: Mutex<Connection>,
+    readers: Vec<Mutex<Connection>>,
+    next_reader: AtomicUsize,
+}
 
 const SCHEMA: &str = r#"
-PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS videos (
   id TEXT PRIMARY KEY,
   aweme_id TEXT, title TEXT, author_id TEXT, author_name TEXT,
@@ -16,13 +27,9 @@ CREATE TABLE IF NOT EXISTS videos (
   file_size INTEGER NOT NULL DEFAULT 0, file_hash TEXT, resolution TEXT,
   duration_ms INTEGER, width INTEGER, height INTEGER,
   create_time INTEGER NOT NULL DEFAULT 0, sync_time INTEGER NOT NULL DEFAULT 0,
-  playable INTEGER NOT NULL DEFAULT 1, deleted_at INTEGER, raw_json TEXT
+  playable INTEGER NOT NULL DEFAULT 1, deleted_at INTEGER, raw_json TEXT,
+  rand_key INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_videos_type_sync ON videos(type, sync_time DESC) WHERE deleted_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_videos_author ON videos(author_id, sync_time DESC) WHERE deleted_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_videos_cate ON videos(cate_id, sync_time DESC) WHERE deleted_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_videos_sync ON videos(sync_time DESC) WHERE deleted_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_videos_hash ON videos(file_hash) WHERE file_hash IS NOT NULL;
 CREATE TABLE IF NOT EXISTS authors (
   author_id TEXT PRIMARY KEY, name TEXT, avatar_url TEXT,
   video_count INTEGER NOT NULL DEFAULT 0, last_sync_time INTEGER NOT NULL DEFAULT 0,
@@ -33,6 +40,7 @@ CREATE TABLE IF NOT EXISTS collections (
   cover_url TEXT, video_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS summary_cache (key TEXT PRIMARY KEY, value INTEGER NOT NULL DEFAULT 0);
 CREATE VIRTUAL TABLE IF NOT EXISTS videos_fts USING fts5(
   title, author_name, tag1, tag2, tag3,
   content='videos', content_rowid='rowid', tokenize='trigram'
@@ -53,66 +61,173 @@ CREATE TRIGGER IF NOT EXISTS videos_au AFTER UPDATE OF title,author_name,tag1,ta
 END;
 "#;
 
+/// Indexes created after the rand_key migration so old DBs upgrade cleanly.
+const INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_videos_type_sync ON videos(type, sync_time DESC) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_videos_author ON videos(author_id, sync_time DESC) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_videos_cate ON videos(cate_id, sync_time DESC) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_videos_sync ON videos(sync_time DESC) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_videos_hash ON videos(file_hash) WHERE file_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_videos_rand ON videos(rand_key) WHERE deleted_at IS NULL AND playable=1;
+CREATE INDEX IF NOT EXISTS idx_videos_type_rand ON videos(type, rand_key) WHERE deleted_at IS NULL AND playable=1;
+CREATE INDEX IF NOT EXISTS idx_videos_author_rand ON videos(author_id, rand_key) WHERE deleted_at IS NULL AND playable=1;
+CREATE INDEX IF NOT EXISTS idx_videos_cate_rand ON videos(cate_id, rand_key) WHERE deleted_at IS NULL AND playable=1;
+CREATE INDEX IF NOT EXISTS idx_videos_type_playable ON videos(type) WHERE deleted_at IS NULL AND playable=1;
+CREATE INDEX IF NOT EXISTS idx_authors_count ON authors(video_count DESC);
+CREATE INDEX IF NOT EXISTS idx_authors_recent ON authors(last_sync_time DESC);
+"#;
+
+fn pragmas(conn: &Connection) {
+    let _ = conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA busy_timeout=5000;
+         PRAGMA cache_size=-16000;
+         PRAGMA temp_store=MEMORY;",
+    );
+}
+
+/// Deterministic per-video random key (splitmix64 of FNV-1a(id)).
+/// Random feed = rotation over the rand_key index: seed picks a start key,
+/// pages walk the index and wrap around. O(page) instead of sorting 56k rows.
+pub fn rand_key_for(id: &str) -> i64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in id.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    splitmix64(h) as i64
+}
+
+pub fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+/// Start key for a random-feed seed.
+pub fn seed_start_key(seed: i64) -> i64 {
+    splitmix64(seed as u64 ^ 0x51_7c_c1_b7_27_22_0a_95) as i64
+}
+
 impl Db {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
+        pragmas(&conn);
         conn.execute_batch(SCHEMA)?;
-        Ok(Self(Mutex::new(conn)))
+        migrate(&conn)?;
+        conn.execute_batch(INDEXES)?;
+        backfill_rand_keys(&conn)?;
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let r = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            pragmas(&r);
+            readers.push(Mutex::new(r));
+        }
+        Ok(Self { writer: Mutex::new(conn), readers, next_reader: AtomicUsize::new(0) })
     }
 
     #[cfg(test)]
     pub fn memory() -> Self {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
-        Self(Mutex::new(conn))
+        migrate(&conn).unwrap();
+        conn.execute_batch(INDEXES).unwrap();
+        Self { writer: Mutex::new(conn), readers: Vec::new(), next_reader: AtomicUsize::new(0) }
     }
 
-    pub fn upsert_page(&self, items: &[UpstreamVideo]) -> anyhow::Result<()> {
-        let mut conn = self.0.lock().unwrap();
+    /// A read connection (never blocks behind sync writes under WAL).
+    pub fn read(&self) -> MutexGuard<'_, Connection> {
+        if self.readers.is_empty() {
+            return self.writer.lock().unwrap();
+        }
+        let i = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        // Prefer a free reader; fall back to round-robin blocking.
+        for k in 0..self.readers.len() {
+            if let Ok(g) = self.readers[(i + k) % self.readers.len()].try_lock() {
+                return g;
+            }
+        }
+        self.readers[i].lock().unwrap()
+    }
+
+    pub fn write(&self) -> MutexGuard<'_, Connection> {
+        self.writer.lock().unwrap()
+    }
+
+    /// Upsert one upstream page. Returns rows actually inserted/changed;
+    /// unchanged rows are skipped entirely (no write, no FTS trigger churn),
+    /// which makes full reconciliation cheap after the first pass.
+    pub fn upsert_page(&self, items: &[UpstreamVideo]) -> anyhow::Result<usize> {
+        let mut conn = self.writer.lock().unwrap();
         let tx = conn.transaction()?;
+        let mut changed = 0usize;
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO videos(id,aweme_id,title,author_id,author_name,type,cate_id,tag1,tag2,tag3,
-                 cover_url,avatar_url,file_size,file_hash,resolution,create_time,sync_time,playable,deleted_at,raw_json)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,NULL,?19)
+                 cover_url,avatar_url,file_size,file_hash,resolution,create_time,sync_time,playable,deleted_at,raw_json,rand_key)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,NULL,?19,?20)
                  ON CONFLICT(id) DO UPDATE SET aweme_id=excluded.aweme_id,title=excluded.title,
                  author_id=excluded.author_id,author_name=excluded.author_name,type=excluded.type,
                  cate_id=excluded.cate_id,tag1=excluded.tag1,tag2=excluded.tag2,tag3=excluded.tag3,
                  cover_url=excluded.cover_url,avatar_url=excluded.avatar_url,file_size=excluded.file_size,
                  file_hash=excluded.file_hash,resolution=excluded.resolution,create_time=excluded.create_time,
-                 sync_time=excluded.sync_time,playable=excluded.playable,deleted_at=NULL,raw_json=excluded.raw_json",
+                 sync_time=excluded.sync_time,playable=excluded.playable,deleted_at=NULL,raw_json=excluded.raw_json
+                 WHERE videos.title IS NOT excluded.title OR videos.author_id IS NOT excluded.author_id
+                    OR videos.author_name IS NOT excluded.author_name OR videos.type IS NOT excluded.type
+                    OR videos.cate_id IS NOT excluded.cate_id OR videos.sync_time IS NOT excluded.sync_time
+                    OR videos.playable IS NOT excluded.playable OR videos.deleted_at IS NOT NULL
+                    OR videos.file_size IS NOT excluded.file_size OR videos.cover_url IS NOT excluded.cover_url",
             )?;
             for v in items {
                 let tag = |i: usize| v.tags.get(i).cloned();
-                stmt.execute(params![
+                changed += stmt.execute(params![
                     v.id, v.aweme_id, v.title, v.author_id, v.author, v.type_code, v.cate_id,
                     tag(0), tag(1), tag(2), v.cover_url, v.avatar_url, v.file_size, v.file_hash,
-                    v.resolution, v.create_time, v.sync_time, v.playable as i64, v.raw_json
+                    v.resolution, v.create_time, v.sync_time, v.playable as i64, v.raw_json,
+                    rand_key_for(&v.id)
                 ])?;
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(changed)
     }
 
-    pub fn upsert_collection(&self, id: &str, x_id: Option<&str>, name: &str, ty: i64, cover: &str) {
-        let conn = self.0.lock().unwrap();
-        let _ = conn.execute(
-            "INSERT INTO collections(id,x_id,name,type,cover_url) VALUES(?1,?2,?3,?4,?5)
-             ON CONFLICT(id) DO UPDATE SET x_id=excluded.x_id,name=excluded.name,type=excluded.type,cover_url=excluded.cover_url",
-            params![id, x_id, name, ty, cover],
-        );
+    pub fn upsert_collections(&self, items: &[(String, Option<String>, String, i64, String)]) {
+        let mut conn = self.writer.lock().unwrap();
+        let tx = match conn.transaction() {
+            Ok(tx) => tx,
+            Err(_) => return,
+        };
+        {
+            if let Ok(mut stmt) = tx.prepare(
+                "INSERT INTO collections(id,x_id,name,type,cover_url) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(id) DO UPDATE SET x_id=excluded.x_id,name=excluded.name,type=excluded.type,cover_url=excluded.cover_url",
+            ) {
+                for (id, x_id, name, ty, cover) in items {
+                    let _ = stmt.execute(params![id, x_id, name, ty, cover]);
+                }
+            }
+        }
+        let _ = tx.commit();
     }
 
-    /// Rebuild authors + collection counts; derive collections from videos when
-    /// upstream cate list is unavailable (name unknown -> placeholder).
+    /// Rebuild authors + collection counts + summary cache in one transaction.
+    /// Runs on the writer connection; readers keep serving the previous
+    /// snapshot under WAL meanwhile.
     pub fn rebuild_aggregates(&self) -> anyhow::Result<()> {
-        let conn = self.0.lock().unwrap();
+        let started = std::time::Instant::now();
+        let conn = self.writer.lock().unwrap();
         conn.execute_batch(
-            "DELETE FROM authors;
+            "BEGIN;
+             DELETE FROM authors;
              INSERT INTO authors(author_id,name,avatar_url,video_count,last_sync_time,sample_video_id)
              SELECT author_id, MAX(author_name), MAX(avatar_url), COUNT(*), MAX(sync_time), MAX(id)
              FROM videos WHERE deleted_at IS NULL AND author_id IS NOT NULL AND author_id<>''
@@ -120,15 +235,43 @@ impl Db {
              INSERT OR IGNORE INTO collections(id,name,type)
              SELECT DISTINCT cate_id, '', type FROM videos
              WHERE deleted_at IS NULL AND cate_id IS NOT NULL AND cate_id<>'' AND type IN (5,6,7);
-             UPDATE collections SET video_count=(
-               SELECT COUNT(*) FROM videos WHERE videos.cate_id=collections.id AND deleted_at IS NULL);",
+             UPDATE collections SET video_count=COALESCE((
+               SELECT cnt FROM (SELECT cate_id, COUNT(*) AS cnt FROM videos
+                                WHERE deleted_at IS NULL AND cate_id IS NOT NULL GROUP BY cate_id) g
+               WHERE g.cate_id=collections.id), 0);
+             DELETE FROM summary_cache;
+             INSERT INTO summary_cache(key,value)
+               SELECT 'total', COUNT(*) FROM videos WHERE deleted_at IS NULL AND playable=1;
+             INSERT INTO summary_cache(key,value)
+               SELECT 'type_' || type, COUNT(*) FROM videos
+               WHERE deleted_at IS NULL AND playable=1 GROUP BY type;
+             INSERT INTO summary_cache(key,value) SELECT 'authors', COUNT(*) FROM authors;
+             COMMIT;",
         )?;
+        let ms = started.elapsed().as_millis();
+        if ms > 200 {
+            tracing::warn!(elapsed_ms = ms as u64, "slow rebuild_aggregates");
+        }
         Ok(())
+    }
+
+    pub fn summary_cache(&self) -> std::collections::HashMap<String, i64> {
+        let conn = self.read();
+        let mut out = std::collections::HashMap::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT key,value FROM summary_cache") {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                for row in rows.flatten() {
+                    out.insert(row.0, row.1);
+                }
+            }
+        }
+        out
     }
 
     /// Soft-delete rows not seen in a full reconciliation pass.
     pub fn mark_missing_deleted(&self, seen: &std::collections::HashSet<String>, now_ms: i64) -> anyhow::Result<i64> {
-        let mut conn = self.0.lock().unwrap();
+        let started = std::time::Instant::now();
+        let mut conn = self.writer.lock().unwrap();
         let tx = conn.transaction()?;
         tx.execute("CREATE TEMP TABLE IF NOT EXISTS seen_ids(id TEXT PRIMARY KEY)", [])?;
         tx.execute("DELETE FROM seen_ids", [])?;
@@ -143,11 +286,15 @@ impl Db {
             params![now_ms],
         )?;
         tx.commit()?;
+        let ms = started.elapsed().as_millis();
+        if ms > 200 {
+            tracing::warn!(elapsed_ms = ms as u64, seen = seen.len(), "slow mark_missing_deleted");
+        }
         Ok(n as i64)
     }
 
     pub fn get_state(&self, key: &str) -> Option<String> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.read();
         conn.query_row("SELECT value FROM sync_state WHERE key=?1", params![key], |r| r.get(0))
             .optional()
             .ok()
@@ -155,7 +302,7 @@ impl Db {
     }
 
     pub fn set_state(&self, key: &str, value: &str) {
-        let conn = self.0.lock().unwrap();
+        let conn = self.writer.lock().unwrap();
         let _ = conn.execute(
             "INSERT INTO sync_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![key, value],
@@ -163,10 +310,52 @@ impl Db {
     }
 
     pub fn video_count(&self) -> i64 {
-        let conn = self.0.lock().unwrap();
+        // Cached total first (health is probed often); fall back to COUNT.
+        let conn = self.read();
+        if let Ok(Some(n)) = conn
+            .query_row("SELECT value FROM summary_cache WHERE key='total'", [], |r| r.get::<_, i64>(0))
+            .optional()
+        {
+            return n;
+        }
         conn.query_row("SELECT COUNT(*) FROM videos WHERE deleted_at IS NULL", [], |r| r.get(0))
             .unwrap_or(0)
     }
+}
+
+fn migrate(conn: &Connection) -> anyhow::Result<()> {
+    let has_rand: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('videos') WHERE name='rand_key'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_rand == 0 {
+        conn.execute("ALTER TABLE videos ADD COLUMN rand_key INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+    Ok(())
+}
+
+fn backfill_rand_keys(conn: &Connection) -> anyhow::Result<()> {
+    let ids: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT id FROM videos WHERE rand_key=0")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.flatten().collect()
+    };
+    if ids.is_empty() {
+        return Ok(());
+    }
+    tracing::info!(rows = ids.len(), "backfilling rand_key");
+    for chunk in ids.chunks(1000) {
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare("UPDATE videos SET rand_key=?1 WHERE id=?2")?;
+            for id in chunk {
+                stmt.execute(params![rand_key_for(id), id])?;
+            }
+        }
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 pub fn row_to_video(row: &rusqlite::Row) -> rusqlite::Result<Video> {

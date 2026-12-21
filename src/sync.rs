@@ -121,6 +121,7 @@ impl Syncer {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         let mut seen: HashSet<String> = HashSet::new();
+        let mut total_changed = 0usize;
         let mut max_sync = watermark;
         let mut page = 1i64;
         loop {
@@ -133,7 +134,14 @@ impl Syncer {
                     seen.insert(v.id.clone());
                 }
             }
-            self.db.upsert_page(&p.items)?;
+            // Write off the async runtime; readers use separate WAL
+            // connections and are not blocked by this.
+            let db = self.db.clone();
+            let items = p.items.clone();
+            total_changed += tokio::task::spawn_blocking(move || db.upsert_page(&items))
+                .await
+                .map_err(|e| anyhow::anyhow!(e))??;
+            tokio::task::yield_now().await;
             {
                 let mut st = self.status.write().unwrap();
                 st.pages_fetched += 1;
@@ -153,15 +161,29 @@ impl Syncer {
             }
         }
         // collections (best effort; derived from videos in rebuild if absent)
-        for (id, x_id, name, ty, cover) in self.upstream.collections().await {
-            self.db.upsert_collection(&id, x_id.as_deref(), &name, ty, &cover);
+        let collections = self.upstream.collections().await;
+        {
+            let db = self.db.clone();
+            tokio::task::spawn_blocking(move || db.upsert_collections(&collections))
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
         }
         let mut deleted = 0i64;
         if full && !seen.is_empty() {
-            deleted = self.db.mark_missing_deleted(&seen, now_ms())?;
+            let db = self.db.clone();
+            deleted = tokio::task::spawn_blocking(move || db.mark_missing_deleted(&seen, now_ms()))
+                .await
+                .map_err(|e| anyhow::anyhow!(e))??;
             self.db.set_state("last_full_at", &now_ms().to_string());
         }
-        self.db.rebuild_aggregates()?;
+        // Skip the aggregate rebuild when nothing changed (steady-state
+        // incremental syncs); it is the most expensive write-side step.
+        if total_changed > 0 || deleted > 0 || full {
+            let db = self.db.clone();
+            tokio::task::spawn_blocking(move || db.rebuild_aggregates())
+                .await
+                .map_err(|e| anyhow::anyhow!(e))??;
+        }
         self.db.set_state("watermark_sync_time", &max_sync.to_string());
         self.status.write().unwrap().watermark_sync_time = max_sync;
         Ok(format!(
