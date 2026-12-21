@@ -21,5 +21,8 @@ services:
       # THUMB_BACKFILL: "on"          # 后台批量补齐开关，off 关闭
       # THUMB_BACKFILL_PER_MIN: "30"  # 后台补齐速率（条/分钟）
       # THUMB_CONCURRENCY: "2"        # 同时抽帧数上限
+      # 博主头像补齐（CDN 带 Referer 抓取并本地缓存）
+      # AVATAR_BACKFILL: "on"         # 后台批量补齐开关，off 关闭
+      # AVATAR_BACKFILL_PER_MIN: "60" # 头像补齐速率（博主/分钟）
     volumes:
       - ./data:/data

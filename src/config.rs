@@ -20,6 +20,10 @@ pub struct Config {
     /// Backfill rate limit (videos per minute).
     pub thumb_backfill_per_min: u32,
     pub ffmpeg_path: String,
+    /// Background avatar backfill on/off.
+    pub avatar_backfill: bool,
+    /// Avatar backfill rate limit (authors per minute).
+    pub avatar_backfill_per_min: u32,
 }
 
 fn var(key: &str, default: &str) -> String {
@@ -57,6 +61,11 @@ impl Config {
             ),
             thumb_backfill_per_min: var("THUMB_BACKFILL_PER_MIN", "30").parse().unwrap_or(30),
             ffmpeg_path: var("FFMPEG_PATH", "ffmpeg"),
+            avatar_backfill: !matches!(
+                var("AVATAR_BACKFILL", "on").trim().to_ascii_lowercase().as_str(),
+                "off" | "false" | "0" | "no"
+            ),
+            avatar_backfill_per_min: var("AVATAR_BACKFILL_PER_MIN", "60").parse().unwrap_or(60),
         })
     }
 }

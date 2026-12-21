@@ -31,6 +31,8 @@ docker pull ghcr.io/x1027966382/dysync-bridge:latest
 | `THUMB_BACKFILL` | 否 | 缩略图后台补齐开关，默认 `on`，`off` 关闭 |
 | `THUMB_BACKFILL_PER_MIN` | 否 | 后台补齐速率（条/分钟），默认 30 |
 | `THUMB_CONCURRENCY` | 否 | 同时抽帧的 ffmpeg 数量上限，默认 2 |
+| `AVATAR_BACKFILL` | 否 | 博主头像后台补齐开关，默认 `on`，`off` 关闭 |
+| `AVATAR_BACKFILL_PER_MIN` | 否 | 头像补齐速率（博主/分钟），默认 60 |
 
 首次启动自动全量同步（5.6 万条约几分钟），之后每 10 分钟增量同步。
 App 里把服务器地址改成 `http://<NAS地址>:10202`，用 `ADMIN_USER/ADMIN_PASS` 登录。
@@ -53,7 +55,8 @@ App 里把服务器地址改成 `http://<NAS地址>:10202`，用 `ADMIN_USER/ADM
 | `GET /api/video/{id}` | 视频详情 |
 | `GET /api/video/{id}/play` | 播放流代理，Range 透传（支持拖动进度） |
 | `GET /api/video/{id}/cover` | 封面：本地缓存 → 实体封面 → ffmpeg 抽帧生成（宽 360 JPEG）后缓存 |
-| `GET /api/video/{id}/avatar` | 博主头像，本地缓存 |
+| `GET /api/video/{id}/avatar` | 博主头像（按视频找博主） |
+| `GET /api/author/{id}/avatar` | 博主头像（按博主 ID） |
 | `GET /api/sync/status` | 同步状态：运行中/模式/上游状态/上次结果/水位线 |
 | `POST /api/sync/run?mode=incremental\|full` | 手动触发同步（异步） |
 
@@ -102,6 +105,12 @@ DysyncApp ──▶ dysync-bridge (axum + SQLite) ──▶ 抖小云旧版 :101
   后台按 `THUMB_BACKFILL_PER_MIN` 速率补齐无封面视频（同步期间暂停），
   失败记录在 `thumb_state` 表退避重试（最多 3 次后冷却 7 天）。
   `/api/health` 与 `/api/sync/status` 的 `thumbs` 字段给出 cached/failed/pending 计数。
+- 头像：同步保存实体 `AuthorAvatar`（抖小云本地路径）与 `AuthorAvatarUrl`（抖音 CDN）
+  两个字段；取图顺序为本地按博主缓存 → CDN（带抖音 Referer+浏览器 UA 过防盗链，
+  校验图片魔数后永久缓存）→ 由本地路径推导的上游静态路径（`/.avatars/{uid}.jpg` 等）
+  → 上游头像接口（新版抖小云）。后台按 `AVATAR_BACKFILL_PER_MIN` 速率补齐全部博主
+  （同步期间暂停），失败记录在 `avatar_state` 表退避重试；`avatars` 字段给出计数。
+  升级后旧库自动加列，头像路径在下一次同步（增量/全量）时补齐。
 - 鉴权：中间层自有 JWT（HS256），与抖小云凭据解耦，App 拿不到抖小云密码。
 - 资源：空闲内存 <50MB，单容器，数据在 `/data` 卷。
 

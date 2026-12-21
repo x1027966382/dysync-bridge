@@ -149,6 +149,24 @@ impl Upstream {
     pub async fn get_url(&self, url: &str) -> anyhow::Result<reqwest::Response> {
         Ok(self.http.get(url).send().await?)
     }
+
+    /// GET an absolute URL with optional Referer / User-Agent (Douyin CDN
+    /// hotlink protection rejects bare avatar/cover fetches).
+    pub async fn get_url_with_headers(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> anyhow::Result<reqwest::Response> {
+        let mut req = self.http.get(url);
+        if let Some(r) = referer {
+            req = req.header(reqwest::header::REFERER, r);
+        }
+        if let Some(ua) = user_agent {
+            req = req.header(reqwest::header::USER_AGENT, ua);
+        }
+        Ok(req.send().await?)
+    }
 }
 
 #[cfg(test)]

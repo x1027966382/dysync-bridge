@@ -1,4 +1,5 @@
 use crate::auth;
+use crate::avatar::AvatarService;
 use crate::config::Config;
 use crate::db::{row_to_video, Db, VIDEO_COLS, VIDEO_FROM};
 use crate::model::type_code;
@@ -25,6 +26,7 @@ pub struct AppState {
     pub upstream: Arc<Upstream>,
     pub syncer: Arc<Syncer>,
     pub thumbs: Arc<ThumbService>,
+    pub avatars: Arc<AvatarService>,
 }
 
 fn ok(data: Value) -> Response {
@@ -84,18 +86,20 @@ async fn login(State(state): State<AppState>, Json(req): Json<LoginReq>) -> Resp
 async fn health(State(state): State<AppState>) -> Response {
     let st = state.syncer.status();
     let thumbs = state.thumbs.clone();
+    let avatars = state.avatars.clone();
     let db = state.db.clone();
-    let (total, thumb_stats) = tokio::task::spawn_blocking(move || {
-        (db.video_count(), thumbs.stats())
+    let (total, thumb_stats, avatar_stats) = tokio::task::spawn_blocking(move || {
+        (db.video_count(), thumbs.stats(), avatars.stats())
     })
     .await
-    .unwrap_or((0, json!({})));
+    .unwrap_or((0, json!({}), json!({})));
     ok(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "upstream": st.upstream,
         "totalVideos": total,
         "thumbs": thumb_stats,
+        "avatars": avatar_stats,
     }))
 }
 
@@ -384,7 +388,7 @@ fn authors_query(db: &Db, q: &AuthorsQuery) -> Value {
                 Ok(json!({
                     "authorId": r.get::<_, String>(0)?,
                     "name": r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    "avatarUrl": sample.as_ref().map(|id| format!("/api/video/{id}/avatar")).unwrap_or_default(),
+                    "avatarUrl": format!("/api/author/{}/avatar", r.get::<_, String>(0)?),
                     "count": r.get::<_, i64>(3)?,
                     "latestSyncTime": r.get::<_, i64>(4)?,
                     "sampleVideoId": sample.unwrap_or_default(),
@@ -532,7 +536,7 @@ pub async fn purge_poisoned_image_cache(data_dir: &std::path::Path) {
         return;
     }
     let mut removed = 0usize;
-    for kind in ["avatar", "cover"] {
+    for kind in ["avatar", "cover", "avatar-author"] {
         let dir = cache_root.join(kind);
         if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
@@ -633,16 +637,41 @@ async fn cover(State(s): State<AppState>, h: HeaderMap, Path(id): Path<String>, 
     image(&s, &h, &tq, &id, "cover").await
 }
 
+fn image_response(found: Option<(Vec<u8>, &'static str)>) -> Response {
+    match found {
+        Some((bytes, ct)) => Response::builder()
+            .header(header::CONTENT_TYPE, ct)
+            .header(header::CACHE_CONTROL, "public, max-age=86400")
+            .body(Body::from(bytes))
+            .unwrap(),
+        None => err(StatusCode::NOT_FOUND, "image not found"),
+    }
+}
+
+/// Author avatar via AvatarService (cache by author -> CDN w/ Referer ->
+/// upstream static path -> upstream endpoint). See avatar.rs.
 async fn avatar(State(s): State<AppState>, h: HeaderMap, Path(id): Path<String>, Query(tq): Query<TokenQuery>) -> Response {
-    image(&s, &h, &tq, &id, "avatar").await
+    if !authorized(&s, &h, tq.token.as_deref()) {
+        return err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    image_response(s.avatars.ensure_for_video(&id).await)
+}
+
+async fn author_avatar(State(s): State<AppState>, h: HeaderMap, Path(id): Path<String>, Query(tq): Query<TokenQuery>) -> Response {
+    if !authorized(&s, &h, tq.token.as_deref()) {
+        return err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    image_response(s.avatars.ensure_avatar(&id).await)
 }
 
 async fn sync_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     require_auth!(&state, &headers);
     let mut v = serde_json::to_value(state.syncer.status()).unwrap_or(Value::Null);
     let thumbs = state.thumbs.clone();
-    if let Ok(stats) = tokio::task::spawn_blocking(move || thumbs.stats()).await {
-        v["thumbs"] = stats;
+    let avatars = state.avatars.clone();
+    if let Ok((t, a)) = tokio::task::spawn_blocking(move || (thumbs.stats(), avatars.stats())).await {
+        v["thumbs"] = t;
+        v["avatars"] = a;
     }
     ok(v)
 }
@@ -674,6 +703,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/video/{id}/play", get(play))
         .route("/api/video/{id}/cover", get(cover))
         .route("/api/video/{id}/avatar", get(avatar))
+        .route("/api/author/{id}/avatar", get(author_avatar))
         .route("/api/sync/status", get(sync_status))
         .route("/api/sync/run", post(sync_run))
         .layer(tower_http::cors::CorsLayer::permissive())
@@ -695,6 +725,7 @@ mod tests {
             author_id: format!("u{author}"),
             author: author.into(),
             avatar_url: String::new(),
+            avatar_path: String::new(),
             cover_url: String::new(),
             type_code: ty,
             cate_id: None,

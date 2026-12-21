@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS videos (
   aweme_id TEXT, title TEXT, author_id TEXT, author_name TEXT,
   type INTEGER NOT NULL DEFAULT 0, cate_id TEXT,
   tag1 TEXT, tag2 TEXT, tag3 TEXT,
-  cover_url TEXT, avatar_url TEXT,
+  cover_url TEXT, avatar_url TEXT, avatar_path TEXT,
   file_size INTEGER NOT NULL DEFAULT 0, file_hash TEXT, resolution TEXT,
   duration_ms INTEGER, width INTEGER, height INTEGER,
   create_time INTEGER NOT NULL DEFAULT 0, sync_time INTEGER NOT NULL DEFAULT 0,
@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS videos (
   rand_key INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS authors (
-  author_id TEXT PRIMARY KEY, name TEXT, avatar_url TEXT,
+  author_id TEXT PRIMARY KEY, name TEXT, avatar_url TEXT, avatar_path TEXT,
   video_count INTEGER NOT NULL DEFAULT 0, last_sync_time INTEGER NOT NULL DEFAULT 0,
   sample_video_id TEXT
 );
@@ -42,6 +42,11 @@ CREATE TABLE IF NOT EXISTS collections (
 CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS thumb_state (
   id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT
+);
+CREATE TABLE IF NOT EXISTS avatar_state (
+  author_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'pending',
   attempts INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0,
   last_error TEXT
 );
@@ -179,25 +184,26 @@ impl Db {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO videos(id,aweme_id,title,author_id,author_name,type,cate_id,tag1,tag2,tag3,
-                 cover_url,avatar_url,file_size,file_hash,resolution,create_time,sync_time,playable,deleted_at,raw_json,rand_key)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,NULL,?19,?20)
+                 cover_url,avatar_url,avatar_path,file_size,file_hash,resolution,create_time,sync_time,playable,deleted_at,raw_json,rand_key)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,NULL,?20,?21)
                  ON CONFLICT(id) DO UPDATE SET aweme_id=excluded.aweme_id,title=excluded.title,
                  author_id=excluded.author_id,author_name=excluded.author_name,type=excluded.type,
                  cate_id=excluded.cate_id,tag1=excluded.tag1,tag2=excluded.tag2,tag3=excluded.tag3,
-                 cover_url=excluded.cover_url,avatar_url=excluded.avatar_url,file_size=excluded.file_size,
+                 cover_url=excluded.cover_url,avatar_url=excluded.avatar_url,avatar_path=excluded.avatar_path,file_size=excluded.file_size,
                  file_hash=excluded.file_hash,resolution=excluded.resolution,create_time=excluded.create_time,
                  sync_time=excluded.sync_time,playable=excluded.playable,deleted_at=NULL,raw_json=excluded.raw_json
                  WHERE videos.title IS NOT excluded.title OR videos.author_id IS NOT excluded.author_id
                     OR videos.author_name IS NOT excluded.author_name OR videos.type IS NOT excluded.type
                     OR videos.cate_id IS NOT excluded.cate_id OR videos.sync_time IS NOT excluded.sync_time
                     OR videos.playable IS NOT excluded.playable OR videos.deleted_at IS NOT NULL
-                    OR videos.file_size IS NOT excluded.file_size OR videos.cover_url IS NOT excluded.cover_url",
+                    OR videos.file_size IS NOT excluded.file_size OR videos.cover_url IS NOT excluded.cover_url
+                    OR videos.avatar_url IS NOT excluded.avatar_url OR videos.avatar_path IS NOT excluded.avatar_path",
             )?;
             for v in items {
                 let tag = |i: usize| v.tags.get(i).cloned();
                 changed += stmt.execute(params![
                     v.id, v.aweme_id, v.title, v.author_id, v.author, v.type_code, v.cate_id,
-                    tag(0), tag(1), tag(2), v.cover_url, v.avatar_url, v.file_size, v.file_hash,
+                    tag(0), tag(1), tag(2), v.cover_url, v.avatar_url, v.avatar_path, v.file_size, v.file_hash,
                     v.resolution, v.create_time, v.sync_time, v.playable as i64, v.raw_json,
                     rand_key_for(&v.id)
                 ])?;
@@ -235,8 +241,8 @@ impl Db {
         conn.execute_batch(
             "BEGIN;
              DELETE FROM authors;
-             INSERT INTO authors(author_id,name,avatar_url,video_count,last_sync_time,sample_video_id)
-             SELECT author_id, MAX(author_name), MAX(avatar_url), COUNT(*), MAX(sync_time), MAX(id)
+             INSERT INTO authors(author_id,name,avatar_url,avatar_path,video_count,last_sync_time,sample_video_id)
+             SELECT author_id, MAX(author_name), MAX(avatar_url), MAX(avatar_path), COUNT(*), MAX(sync_time), MAX(id)
              FROM videos WHERE deleted_at IS NULL AND author_id IS NOT NULL AND author_id<>''
              GROUP BY author_id;
              INSERT OR IGNORE INTO collections(id,name,type)
@@ -331,13 +337,23 @@ impl Db {
 }
 
 fn migrate(conn: &Connection) -> anyhow::Result<()> {
-    let has_rand: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('videos') WHERE name='rand_key'",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_rand == 0 {
+    let has_col = |table: &str, col: &str| -> anyhow::Result<bool> {
+        let n: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name='{col}'"),
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    };
+    if !has_col("videos", "rand_key")? {
         conn.execute("ALTER TABLE videos ADD COLUMN rand_key INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+    // Avatar local path (entity AuthorAvatar), added for avatar scheme A.
+    if !has_col("videos", "avatar_path")? {
+        conn.execute("ALTER TABLE videos ADD COLUMN avatar_path TEXT", [])?;
+    }
+    if !has_col("authors", "avatar_path")? {
+        conn.execute("ALTER TABLE authors ADD COLUMN avatar_path TEXT", [])?;
     }
     Ok(())
 }

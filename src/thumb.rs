@@ -354,6 +354,8 @@ mod tests {
             thumb_backfill: false,
             thumb_backfill_per_min: 30,
             ffmpeg_path: "ffmpeg".into(),
+            avatar_backfill: false,
+            avatar_backfill_per_min: 60,
         })
     }
 
@@ -372,6 +374,7 @@ mod tests {
             author_id: "u1".into(),
             author: "a".into(),
             avatar_url: String::new(),
+            avatar_path: String::new(),
             cover_url: cover_url.into(),
             type_code: 3,
             cate_id: None,

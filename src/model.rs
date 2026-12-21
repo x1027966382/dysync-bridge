@@ -66,6 +66,8 @@ pub struct UpstreamVideo {
     pub author_id: String,
     pub author: String,
     pub avatar_url: String,
+    /// Local avatar file path on the upstream NAS (entity `AuthorAvatar`).
+    pub avatar_path: String,
     pub cover_url: String,
     pub type_code: i64,
     pub cate_id: Option<String>,
@@ -187,10 +189,8 @@ impl UpstreamVideo {
             title: s(v, "videoTitle"),
             author_id: s(v, "authorId"),
             author: s(v, "author"),
-            avatar_url: {
-                let a = s(v, "authorAvatarUrl");
-                if a.is_empty() { s(v, "authorAvatar") } else { a }
-            },
+            avatar_url: s(v, "authorAvatarUrl"),
+            avatar_path: s(v, "authorAvatar"),
             cover_url: s(v, "videoCoverUrl"),
             type_code: v.get("viedoType").and_then(|x| x.as_i64()).unwrap_or(0),
             cate_id: opt_s(v, "cateId").or_else(|| opt_s(v, "cateXId")),

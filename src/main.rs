@@ -1,4 +1,5 @@
 mod api;
+mod avatar;
 mod auth;
 mod config;
 mod db;
@@ -63,9 +64,16 @@ async fn main() -> anyhow::Result<()> {
         Some(syncer.clone()),
     ));
     tokio::spawn(thumbs.clone().backfill_loop());
+    let avatars = Arc::new(avatar::AvatarService::new(
+        cfg.clone(),
+        db.clone(),
+        upstream.clone(),
+        Some(syncer.clone()),
+    ));
+    tokio::spawn(avatars.clone().backfill_loop());
 
     api::purge_poisoned_image_cache(&cfg.data_dir).await;
-    let state = AppState { cfg: cfg.clone(), db, upstream, syncer, thumbs };
+    let state = AppState { cfg: cfg.clone(), db, upstream, syncer, thumbs, avatars };
     let app = api::router(state);
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
     tracing::info!("dysync-bridge listening on {} upstream={}", cfg.listen, cfg.upstream_url);
