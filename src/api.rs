@@ -139,15 +139,15 @@ async fn feed(State(state): State<AppState>, headers: HeaderMap, Query(q): Query
         args.push(a.to_string().into());
     }
     let keyword = q.keyword.as_deref().map(str::trim).filter(|k| !k.is_empty());
-    let from = if keyword.is_some() {
+    let from = if let Some(keyword) = keyword {
         // FTS5 trigram needs >=3 chars; shorter keywords fall back to LIKE.
-        if keyword.unwrap().chars().count() >= 3 {
+        if keyword.chars().count() >= 3 {
             where_.push("v.rowid IN (SELECT rowid FROM videos_fts WHERE videos_fts MATCH ?)".into());
-            args.push(format!("\"{}\"", keyword.unwrap().replace('"', "\"\"")).into());
+            args.push(format!("\"{}\"", keyword.replace('"', "\"\"")).into());
             VIDEO_FROM.to_string()
         } else {
             where_.push("(v.title LIKE ? OR v.author_name LIKE ?)".into());
-            let like = format!("%{}%", keyword.unwrap());
+            let like = format!("%{keyword}%");
             args.push(like.clone().into());
             args.push(like.into());
             VIDEO_FROM.to_string()
