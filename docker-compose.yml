@@ -1,0 +1,21 @@
+services:
+  dysync-bridge:
+    image: ghcr.io/x1027966382/dysync-bridge:latest
+    container_name: dysync-bridge
+    restart: unless-stopped
+    ports:
+      - "10202:10202"
+    environment:
+      # 抖小云地址（局域网内地址即可，不要暴露公网）
+      UPSTREAM_URL: "http://192.168.1.10:10101"
+      UPSTREAM_USER: "douyin"
+      UPSTREAM_PASS: "改成抖小云密码"
+      # App 登录中间层用的账号（自己设）
+      ADMIN_USER: "admin"
+      ADMIN_PASS: "改成强密码"
+      # JWT 签名密钥，至少 32 位随机字符串（openssl rand -hex 32）
+      JWT_SECRET: "改成至少32位随机字符串"
+      SYNC_INTERVAL_SECS: "600"
+      # FULL_SYNC_HOUR: "3"
+    volumes:
+      - ./data:/data

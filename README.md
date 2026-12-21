@@ -1,0 +1,105 @@
+# dysync-bridge
+
+Rust 中间层服务端：跑在 NAS（fnOS Docker）上，位于 DysyncApp 与旧版抖小云
+（dysync.net）之间。把抖小云的视频元数据同步到本地 SQLite 并建索引，
+给 App 提供统一、快速的信息流 API；播放流 Range 透传代理，封面/头像本地缓存。
+抖小云只需局域网可达，不必再暴露公网。
+
+设计文档见 dysync-server-design/DESIGN.md（本仓库为阶段一 MVP）。
+
+## 部署（fnOS Docker）
+
+镜像由 GitHub Actions 自动构建推送到 GHCR，NAS 上直接拉取：
+
+```bash
+docker pull ghcr.io/x1027966382/dysync-bridge:latest
+```
+
+用仓库里的 `docker-compose.yml`（fnOS Docker 管理界面可导入 compose），
+改好环境变量后启动：
+
+| 变量 | 必填 | 说明 |
+|---|---|---|
+| `UPSTREAM_URL` | 是 | 抖小云地址，局域网地址即可，如 `http://192.168.1.10:10101` |
+| `UPSTREAM_USER` / `UPSTREAM_PASS` | 是 | 抖小云账号密码（只存在服务端，不下发 App） |
+| `ADMIN_USER` / `ADMIN_PASS` | 是 | App 登录中间层用的账号，自己设强密码 |
+| `JWT_SECRET` | 是 | 至少 32 位随机字符串，`openssl rand -hex 32` 生成 |
+| `LISTEN` | 否 | 默认 `0.0.0.0:10202` |
+| `DATA_DIR` | 否 | 默认 `/data`（SQLite + 封面缓存，compose 已挂卷） |
+| `SYNC_INTERVAL_SECS` | 否 | 增量同步间隔，默认 600 秒 |
+| `FULL_SYNC_HOUR` | 否 | 每日全量对账的小时（0–23，UTC），不设则只在首次/手动全量 |
+
+首次启动自动全量同步（5.6 万条约几分钟），之后每 10 分钟增量同步。
+App 里把服务器地址改成 `http://<NAS地址>:10202`，用 `ADMIN_USER/ADMIN_PASS` 登录。
+
+本地开发：`cargo run`（需先 export 上面必填变量），`cargo test` 跑单元测试。
+
+## API
+
+统一信封 `{code:0, data:...}`，错误 `{code:<HTTP状态>, message:"..."}`。
+除健康检查与登录外，都需 `Authorization: Bearer <token>`；
+播放/封面/头像也可用 `?token=<token>`（方便播放器/下载场景）。
+
+| 接口 | 说明 |
+|---|---|
+| `GET /api/health` | 健康检查（免鉴权）：版本、上游状态、视频总数 |
+| `POST /api/auth/login` | `{username,password}` → `{token,expiresAt,userName}`，token 有效期 30 天 |
+| `GET /api/feed` | 信息流。参数：`type=all\|favorite\|collect\|follow\|custom\|mix\|series`、`cateId`、`authorId`、`keyword`（标题/博主/标签全文搜索）、`order=random\|latest\|oldest`、`seed`（随机种子，翻页传同一种子不重不漏）、`page`、`pageSize`（≤60） |
+| `GET /api/summary` | 各分类准确计数 + 博主数 + 收藏夹/合集/短剧列表（带计数） |
+| `GET /api/authors` | 博主列表：`keyword`、`page`、`pageSize`、`sort=count\|recent` |
+| `GET /api/video/{id}` | 视频详情 |
+| `GET /api/video/{id}/play` | 播放流代理，Range 透传（支持拖动进度） |
+| `GET /api/video/{id}/cover` | 封面，本地缓存 |
+| `GET /api/video/{id}/avatar` | 博主头像，本地缓存 |
+| `GET /api/sync/status` | 同步状态：运行中/模式/上游状态/上次结果/水位线 |
+| `POST /api/sync/run?mode=incremental\|full` | 手动触发同步（异步） |
+
+feed 条目示例：
+
+```json
+{
+  "id": "2102552555455557632", "title": "...", "authorId": "...", "author": "...",
+  "type": "follow", "typeName": "关注", "typeCode": 3,
+  "cateId": null, "cateName": null, "tags": ["美食"],
+  "coverUrl": "/api/video/2102552555455557632/cover",
+  "avatarUrl": "/api/video/2102552555455557632/avatar",
+  "playUrl": "/api/video/2102552555455557632/play",
+  "fileSize": 12345678, "resolution": "1080x1920",
+  "durationMs": null, "width": null, "height": null,
+  "createTime": 1735689600000, "syncTime": 1735689600000, "playable": true
+}
+```
+
+`coverUrl/avatarUrl/playUrl` 为相对路径，App 拼当前服务器地址。
+
+示例：
+
+```bash
+TOKEN=$(curl -s -X POST localhost:10202/api/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"你的密码"}' | jq -r .data.token)
+curl -s "localhost:10202/api/feed?type=follow&order=random&seed=42&page=1&pageSize=20" \
+  -H "Authorization: Bearer $TOKEN"
+curl -s localhost:10202/api/sync/status -H "Authorization: Bearer $TOKEN"
+```
+
+## 架构
+
+```
+DysyncApp ──▶ dysync-bridge (axum + SQLite) ──▶ 抖小云旧版 :10101
+                 │  sync worker 定时拉 paged 接口增量同步
+                 │  元数据落 SQLite + FTS5 trigram 全文索引
+                 └  播放流 Range 透传 / 封面头像文件缓存
+```
+
+- 同步：增量按 `syncTime` 水位线倒序拉取；全量对账软删已消失条目；
+  收藏夹列表走上游 cate 接口，不可用时从视频 `cateId` 反推。
+- 鉴权：中间层自有 JWT（HS256），与抖小云凭据解耦，App 拿不到抖小云密码。
+- 资源：空闲内存 <50MB，单容器，数据在 `/data` 卷。
+
+## 已知限制（MVP）
+
+- 时长/宽高（`durationMs/width/height`）暂未补全（阶段三 ffprobe）。
+- 无管理删除/去重/Web 管理页（阶段二）。
+- 登录无限流；公网暴露时请放在反代后面并开启 HTTPS。
+- 封面缓存无 LRU 上限清理。
