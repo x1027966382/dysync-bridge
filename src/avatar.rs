@@ -405,6 +405,7 @@ mod tests {
             thumb_concurrency: 2,
             thumb_backfill: false,
             thumb_backfill_per_min: 30,
+            thumb_cache_max_mb: 300,
             ffmpeg_path: "ffmpeg".into(),
             avatar_backfill: false,
             avatar_backfill_per_min: 60,

@@ -28,9 +28,10 @@ docker pull ghcr.io/x1027966382/dysync-bridge:latest
 | `DATA_DIR` | 否 | 默认 `/data`（SQLite + 封面缓存，compose 已挂卷） |
 | `SYNC_INTERVAL_SECS` | 否 | 增量同步间隔，默认 600 秒 |
 | `FULL_SYNC_HOUR` | 否 | 每日全量对账的小时（0–23，UTC），不设则只在首次/手动全量 |
-| `THUMB_BACKFILL` | 否 | 缩略图后台补齐开关，默认 `on`，`off` 关闭 |
+| `THUMB_BACKFILL` | 否 | 缩略图后台补齐开关，默认 `off`（按需实时抽帧），`on` 开启后台批量补齐 |
 | `THUMB_BACKFILL_PER_MIN` | 否 | 后台补齐速率（条/分钟），默认 30 |
 | `THUMB_CONCURRENCY` | 否 | 同时抽帧的 ffmpeg 数量上限，默认 2 |
+| `THUMB_CACHE_MAX_MB` | 否 | 封面/缩略图缓存上限（MiB），超限按 LRU 淘汰最久未用，默认 300，`0` 不限 |
 | `AVATAR_BACKFILL` | 否 | 博主头像后台补齐开关，默认 `on`，`off` 关闭 |
 | `AVATAR_BACKFILL_PER_MIN` | 否 | 头像补齐速率（博主/分钟），默认 60 |
 
@@ -103,9 +104,14 @@ DysyncApp ──▶ dysync-bridge (axum + SQLite) ──▶ 抖小云旧版 :101
   收藏夹列表走上游 cate 接口，不可用时从视频 `cateId` 反推。
 - 缩略图：封面缺失/失效时用 ffmpeg 从播放流抽帧（长视频取 10% 处，否则第 1 秒，
   失败退到第 0 秒），同 id 并发只抽一次，全局并发受 `THUMB_CONCURRENCY` 限制；
-  后台按 `THUMB_BACKFILL_PER_MIN` 速率补齐无封面视频（同步期间暂停），
+  默认按需实时抽帧（`THUMB_BACKFILL=off`），不后台批量补齐，避免 5.6 万条
+  缩略图占满 NAS 硬盘；设 `THUMB_BACKFILL=on` 后按 `THUMB_BACKFILL_PER_MIN`
+  速率补齐无封面视频（同步期间暂停）。封面缓存（实体封面+抽帧）总量受
+  `THUMB_CACHE_MAX_MB` 限制（默认 300 MiB），超限按 LRU（命中刷新 mtime）
+  淘汰最久未用，插入后与每 10 分钟各检查一次；被淘汰的下次请求重新抽帧。
   失败记录在 `thumb_state` 表退避重试（最多 3 次后冷却 7 天）。
-  `/api/health` 与 `/api/sync/status` 的 `thumbs` 字段给出 cached/failed/pending 计数。
+  `/api/health` 与 `/api/sync/status` 的 `thumbs` 字段给出
+  cached/failed/pending/backfillEnabled/cacheBytes/cacheMaxBytes。
 - 头像：同步保存实体 `AuthorAvatar`（抖小云本地路径）与 `AuthorAvatarUrl`（抖音 CDN）
   两个字段；取图顺序为本地按博主缓存 → CDN（带抖音 Referer+浏览器 UA 过防盗链，
   校验图片魔数后永久缓存）→ 由本地路径推导的上游静态路径（`/.avatars/{uid}.jpg` 等）

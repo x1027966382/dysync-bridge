@@ -7,9 +7,14 @@
 //!
 //! Guard rails: global concurrency semaphore, per-id dedup lock, 15s ffmpeg
 //! timeout, failure tracking in `thumb_state` with backoff (max 3 attempts,
-//! then a 7-day cooldown), and a rate-limited background backfill that only
-//! touches videos without a cover_url (or whose cover fetch already failed)
-//! and pauses while a metadata sync is running.
+//! then a 7-day cooldown).
+//!
+//! Disk policy: extraction is on-demand only by default (`THUMB_BACKFILL`
+//! opt-in) and the whole cover cache dir (entity covers + extracted frames)
+//! is capped at `THUMB_CACHE_MAX_MB` (default 300 MiB, 0 = unlimited) with
+//! LRU eviction by mtime; cache hits touch mtime (throttled to hourly) so
+//! frequently viewed covers survive. Eviction runs after inserts that push
+//! the cache over the cap and periodically every 10 minutes.
 
 use crate::api::sniff_image;
 use crate::config::Config;
@@ -18,9 +23,9 @@ use crate::sync::{now_ms, Syncer};
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::Semaphore;
 
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(15);
@@ -37,6 +42,10 @@ pub struct ThumbService {
     syncer: Option<Arc<Syncer>>,
     semaphore: Arc<Semaphore>,
     inflight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Approximate cover-cache size; `None` until first scan/eviction.
+    /// Only used to decide when an insert should trigger an eviction scan;
+    /// `stats()` always reports a freshly scanned value.
+    approx_bytes: Mutex<Option<u64>>,
 }
 
 impl ThumbService {
@@ -48,15 +57,22 @@ impl ThumbService {
             syncer,
             semaphore: Arc::new(Semaphore::new(permits)),
             inflight: Mutex::new(HashMap::new()),
+            approx_bytes: Mutex::new(None),
         }
     }
 
+    fn cache_dir(&self) -> PathBuf {
+        self.cfg.data_dir.join("cache").join("cover")
+    }
+
     fn cache_file(&self, id: &str) -> PathBuf {
-        self.cfg
-            .data_dir
-            .join("cache")
-            .join("cover")
+        self.cache_dir()
             .join(format!("{}.img", id.replace(['/', '\\'], "_")))
+    }
+
+    /// Cache cap in bytes; 0 means unlimited.
+    fn cache_max_bytes(&self) -> u64 {
+        self.cfg.thumb_cache_max_mb.saturating_mul(1024 * 1024)
     }
 
     fn play_url(&self, id: &str) -> String {
@@ -64,8 +80,19 @@ impl ThumbService {
     }
 
     async fn cached(&self, id: &str) -> Option<Vec<u8>> {
-        let bytes = tokio::fs::read(self.cache_file(id)).await.ok()?;
-        sniff_image(&bytes).map(|_| bytes)
+        let file = self.cache_file(id);
+        let bytes = tokio::fs::read(&file).await.ok()?;
+        let valid = sniff_image(&bytes).is_some();
+        if valid {
+            touch_lru(&file);
+        }
+        valid.then_some(bytes)
+    }
+
+    /// Record a cache hit from the API layer (entity-cover path) so LRU
+    /// eviction keeps frequently viewed covers.
+    pub fn note_hit(&self, id: &str) {
+        touch_lru(&self.cache_file(id));
     }
 
     /// True if this id failed recently enough that we should not retry yet.
@@ -88,9 +115,65 @@ impl ThumbService {
         }
     }
 
-    /// A cover image is cached for this id (entity cover or extracted).
-    pub fn mark_cached(&self, id: &str) {
+    /// A cover image was just written to the cache for this id (entity
+    /// cover fetched by the API layer). Marks state and enforces the cap.
+    pub async fn note_cached(&self, id: &str, bytes_len: u64) {
         self.mark_ok(id);
+        self.after_insert(bytes_len).await;
+    }
+
+    /// Track an inserted file; run an eviction scan if the (approximate)
+    /// cache size now exceeds the cap.
+    async fn after_insert(&self, bytes_len: u64) {
+        let max = self.cache_max_bytes();
+        if max == 0 {
+            return;
+        }
+        let over = {
+            let mut approx = self.approx_bytes.lock().unwrap();
+            match &mut *approx {
+                Some(total) => {
+                    *total = total.saturating_add(bytes_len);
+                    *total > max
+                }
+                // Unknown size (fresh start): scan once via eviction pass,
+                // which also initializes the counter.
+                None => true,
+            }
+        };
+        if over {
+            self.evict_if_over_cap().await;
+        }
+    }
+
+    /// Scan the cover cache and evict least-recently-used files until it
+    /// fits the cap. Evicted ids lose their `thumb_state` row so pending
+    /// counts and on-demand re-extraction stay accurate.
+    pub async fn evict_if_over_cap(&self) {
+        let max = self.cache_max_bytes();
+        if max == 0 {
+            return;
+        }
+        let dir = self.cache_dir();
+        let result = tokio::task::spawn_blocking(move || evict_lru(&dir, max)).await;
+        match result {
+            Ok((evicted_ids, remaining)) => {
+                if !evicted_ids.is_empty() {
+                    let conn = self.db.write();
+                    for id in &evicted_ids {
+                        let _ = conn.execute("DELETE FROM thumb_state WHERE id=?1", params![id]);
+                    }
+                    tracing::info!(
+                        evicted = evicted_ids.len(),
+                        cache_bytes = remaining,
+                        cache_max_bytes = max,
+                        "thumbnail cache LRU eviction"
+                    );
+                }
+                *self.approx_bytes.lock().unwrap() = Some(remaining);
+            }
+            Err(e) => tracing::warn!(error = %e, "thumbnail cache eviction task failed"),
+        }
     }
 
     fn mark_ok(&self, id: &str) {
@@ -181,6 +264,7 @@ impl ThumbService {
                 }
                 self.mark_ok(id);
                 tracing::debug!(id, bytes = bytes.len(), "thumbnail extracted");
+                self.after_insert(bytes.len() as u64).await;
                 Some(bytes)
             }
             Err(e) => {
@@ -205,6 +289,8 @@ impl ThumbService {
                    AND (t.status IS NULL OR t.status='cover_failed')"
             ),
             "backfillEnabled": self.cfg.thumb_backfill,
+            "cacheBytes": cache_bytes(&self.cache_dir()),
+            "cacheMaxBytes": self.cache_max_bytes(),
         })
     }
 
@@ -227,19 +313,34 @@ impl ThumbService {
         .ok()
     }
 
-    /// Background backfill loop: sequential, rate-limited, pauses during
+    /// Background loop. Always runs periodic LRU eviction (every 10 min,
+    /// plus once at startup so an over-cap cache from a previous config
+    /// shrinks immediately). Backfill extraction only runs when opted in
+    /// via THUMB_BACKFILL=on: sequential, rate-limited, pauses during
     /// metadata sync so it never competes with the initial full sync.
     pub async fn backfill_loop(self: Arc<Self>) {
+        // Let startup (and the initial sync) get going first.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        self.evict_if_over_cap().await;
         if !self.cfg.thumb_backfill {
-            tracing::info!("thumbnail backfill disabled (THUMB_BACKFILL=off)");
-            return;
+            tracing::info!(
+                cache_max_mb = self.cfg.thumb_cache_max_mb,
+                "thumbnail backfill off (on-demand only); periodic LRU eviction active"
+            );
+            loop {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                self.evict_if_over_cap().await;
+            }
         }
         let per_min = self.cfg.thumb_backfill_per_min.clamp(1, 600);
         let interval = Duration::from_millis(60_000 / per_min as u64);
         tracing::info!(per_min, "thumbnail backfill started");
-        // Let the initial sync get going first.
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        let mut last_evict = std::time::Instant::now();
         loop {
+            if last_evict.elapsed() >= Duration::from_secs(600) {
+                self.evict_if_over_cap().await;
+                last_evict = std::time::Instant::now();
+            }
             if let Some(syncer) = &self.syncer {
                 if syncer.status().running {
                     tokio::time::sleep(Duration::from_secs(10)).await;
@@ -258,6 +359,72 @@ impl ThumbService {
             }
         }
     }
+}
+
+/// Bump a cache file's mtime for LRU, throttled: skip if touched within
+/// the last hour so hot covers don't cause a write syscall per hit.
+fn touch_lru(file: &Path) {
+    let stale = std::fs::metadata(file)
+        .and_then(|m| m.modified())
+        .map(|mtime| mtime.elapsed().map(|d| d > Duration::from_secs(3600)).unwrap_or(true))
+        .unwrap_or(false);
+    if stale {
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(file) {
+            let _ = f.set_modified(SystemTime::now());
+        }
+    }
+}
+
+/// Total size of `*.img` files in the cover cache dir.
+fn cache_bytes(dir: &Path) -> u64 {
+    scan_cache(dir).iter().map(|(_, size, _)| *size).sum()
+}
+
+/// List cache entries as (path, size, mtime).
+fn scan_cache(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("img") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    out.push((path, meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Evict least-recently-used (oldest mtime first) cache files until the
+/// total fits `max_bytes`. The single newest file is never evicted, so a
+/// just-inserted cover survives even if it alone exceeds the cap.
+/// Returns (evicted ids, remaining bytes).
+fn evict_lru(dir: &Path, max_bytes: u64) -> (Vec<String>, u64) {
+    let mut entries = scan_cache(dir);
+    let mut total: u64 = entries.iter().map(|(_, size, _)| *size).sum();
+    if total <= max_bytes {
+        return (Vec::new(), total);
+    }
+    entries.sort_by_key(|(_, _, mtime)| *mtime);
+    let mut evicted = Vec::new();
+    // Keep at least the newest entry.
+    let evictable = entries.len().saturating_sub(1);
+    for (path, size, _) in entries.into_iter().take(evictable) {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+            if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+                evicted.push(id.to_string());
+            }
+        }
+    }
+    (evicted, total)
 }
 
 /// Seek offsets to try, in order. Long videos: 10% in (skips intros/black
@@ -353,6 +520,7 @@ mod tests {
             thumb_concurrency: 2,
             thumb_backfill: false,
             thumb_backfill_per_min: 30,
+            thumb_cache_max_mb: 300,
             ffmpeg_path: "ffmpeg".into(),
             avatar_backfill: false,
             avatar_backfill_per_min: 60,
@@ -513,6 +681,98 @@ mod tests {
         assert!(svc.ensure_thumb("v1").await.is_some());
         let runs = std::fs::read_to_string(&counter).unwrap().lines().count();
         assert_eq!(runs, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_cache_file(dir: &Path, id: &str, size: usize, age_secs: u64) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let file = dir.join(format!("{id}.img"));
+        std::fs::write(&file, vec![0xFFu8; size]).unwrap();
+        let mtime = SystemTime::now() - Duration::from_secs(age_secs);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        file
+    }
+
+    #[test]
+    fn evict_lru_oldest_first_until_under_cap() {
+        let dir = temp_dir("lru").join("cover");
+        write_cache_file(&dir, "old", 100, 300);
+        write_cache_file(&dir, "mid", 100, 200);
+        write_cache_file(&dir, "new", 100, 100);
+        // Non-cache files are ignored and untouched.
+        std::fs::write(dir.join("x.tmp123"), vec![0u8; 999]).unwrap();
+
+        // Under cap: nothing evicted.
+        let (evicted, total) = evict_lru(&dir, 300);
+        assert!(evicted.is_empty());
+        assert_eq!(total, 300);
+
+        // Cap 150: evict old+mid, keep newest.
+        let (evicted, total) = evict_lru(&dir, 150);
+        assert_eq!(evicted, vec!["old".to_string(), "mid".to_string()]);
+        assert_eq!(total, 100);
+        assert!(!dir.join("old.img").exists());
+        assert!(dir.join("new.img").exists());
+        assert!(dir.join("x.tmp123").exists());
+        assert_eq!(cache_bytes(&dir), 100);
+    }
+
+    #[test]
+    fn evict_lru_keeps_newest_even_if_alone_over_cap() {
+        let dir = temp_dir("lru-keep").join("cover");
+        write_cache_file(&dir, "only", 500, 10);
+        let (evicted, total) = evict_lru(&dir, 100);
+        assert!(evicted.is_empty());
+        assert_eq!(total, 500);
+        assert!(dir.join("only.img").exists());
+    }
+
+    #[test]
+    fn touch_lru_refreshes_stale_mtime_only() {
+        let dir = temp_dir("touch").join("cover");
+        let stale = write_cache_file(&dir, "stale", 10, 7200);
+        touch_lru(&stale);
+        let age = std::fs::metadata(&stale).unwrap().modified().unwrap().elapsed().unwrap();
+        assert!(age < Duration::from_secs(60), "stale file touched: {age:?}");
+
+        let fresh = write_cache_file(&dir, "fresh", 10, 1800);
+        let before = std::fs::metadata(&fresh).unwrap().modified().unwrap();
+        touch_lru(&fresh);
+        let after = std::fs::metadata(&fresh).unwrap().modified().unwrap();
+        assert_eq!(before, after, "recently used file not re-touched");
+    }
+
+    #[tokio::test]
+    async fn eviction_clears_thumb_state_and_stats_report_cap() {
+        let dir = temp_dir("evict-svc");
+        let db = Arc::new(Db::memory());
+        seed_video(&db, "vold", "");
+        seed_video(&db, "vnew", "");
+        let mut cfg = (*test_cfg(dir.clone(), "http://127.0.0.1:1".into())).clone();
+        cfg.thumb_cache_max_mb = 1; // 1 MiB cap
+        let svc = ThumbService::new(Arc::new(cfg), db.clone(), None);
+        let cover = dir.join("cache/cover");
+        write_cache_file(&cover, "vold", 600_000, 300);
+        write_cache_file(&cover, "vnew", 600_000, 100);
+        svc.mark_ok("vold");
+        svc.mark_ok("vnew");
+
+        let stats = svc.stats();
+        assert_eq!(stats["cacheBytes"], 1_200_000);
+        assert_eq!(stats["cacheMaxBytes"], 1024 * 1024);
+        assert_eq!(stats["backfillEnabled"], false);
+
+        svc.evict_if_over_cap().await;
+        assert!(!cover.join("vold.img").exists());
+        assert!(cover.join("vnew.img").exists());
+        let stats = svc.stats();
+        assert_eq!(stats["cacheBytes"], 600_000);
+        assert_eq!(stats["cached"], 1, "evicted id's thumb_state row removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

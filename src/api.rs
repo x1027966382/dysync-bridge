@@ -625,6 +625,9 @@ async fn image(
     let cache_file = cache_dir.join(format!("{}.img", id.replace(['/', '\\'], "_")));
     if let Ok(bytes) = tokio::fs::read(&cache_file).await {
         if let Some(ct) = sniff_image(&bytes) {
+            if kind == "cover" {
+                state.thumbs.note_hit(id);
+            }
             return Response::builder()
                 .header(header::CONTENT_TYPE, ct)
                 .header(header::CACHE_CONTROL, "public, max-age=86400")
@@ -669,7 +672,7 @@ async fn image(
             let _ = tokio::fs::create_dir_all(&cache_dir).await;
             let _ = tokio::fs::write(&cache_file, &bytes).await;
             if kind == "cover" {
-                state.thumbs.mark_cached(id);
+                state.thumbs.note_cached(id, bytes.len() as u64).await;
             }
             Response::builder()
                 .header(header::CONTENT_TYPE, ct)

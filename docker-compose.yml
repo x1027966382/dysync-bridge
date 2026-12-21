@@ -17,10 +17,11 @@ services:
       JWT_SECRET: "改成至少32位随机字符串"
       SYNC_INTERVAL_SECS: "600"
       # FULL_SYNC_HOUR: "3"
-      # 缩略图抽帧（封面缺失/失效时用 ffmpeg 抽帧补齐）
-      # THUMB_BACKFILL: "on"          # 后台批量补齐开关，off 关闭
+      # 缩略图抽帧（封面缺失/失效时用 ffmpeg 按需实时抽帧）
+      # THUMB_BACKFILL: "off"         # 默认关（省硬盘）；on 开启后台批量补齐
       # THUMB_BACKFILL_PER_MIN: "30"  # 后台补齐速率（条/分钟）
       # THUMB_CONCURRENCY: "2"        # 同时抽帧数上限
+      # THUMB_CACHE_MAX_MB: "300"     # 封面缓存上限 MiB，超限 LRU 淘汰，0 不限
       # 博主头像补齐（CDN 带 Referer 抓取并本地缓存）
       # AVATAR_BACKFILL: "on"         # 后台批量补齐开关，off 关闭
       # AVATAR_BACKFILL_PER_MIN: "60" # 头像补齐速率（博主/分钟）
