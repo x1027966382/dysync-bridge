@@ -8,7 +8,7 @@ use crate::thumb::{ThumbService, ON_DEMAND_WAIT};
 use crate::upstream::Upstream;
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -17,7 +17,10 @@ use axum::{
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -27,6 +30,47 @@ pub struct AppState {
     pub syncer: Arc<Syncer>,
     pub thumbs: Arc<ThumbService>,
     pub avatars: Arc<AvatarService>,
+    pub login_guard: Arc<LoginGuard>,
+}
+
+/// Per-IP login failure limiter: 5 consecutive failures lock the IP for
+/// 15 minutes (429). Success clears the record; expired entries are pruned
+/// on access so the map cannot grow unbounded.
+struct LoginFailures {
+    count: u32,
+    locked_until: Option<Instant>,
+    last_seen: Instant,
+}
+
+#[derive(Default)]
+pub struct LoginGuard {
+    failures: Mutex<HashMap<IpAddr, LoginFailures>>,
+}
+
+const LOGIN_MAX_FAILURES: u32 = 5;
+const LOGIN_LOCK: Duration = Duration::from_secs(15 * 60);
+
+impl LoginGuard {
+    fn locked(&self, ip: IpAddr) -> bool {
+        let mut map = self.failures.lock().unwrap();
+        let now = Instant::now();
+        map.retain(|_, e| e.locked_until.map(|u| u > now).unwrap_or(now.duration_since(e.last_seen) < LOGIN_LOCK));
+        matches!(map.get(&ip), Some(e) if e.locked_until.map(|u| u > now).unwrap_or(false))
+    }
+    fn record_failure(&self, ip: IpAddr) {
+        let mut map = self.failures.lock().unwrap();
+        let now = Instant::now();
+        let entry = map.entry(ip).or_insert(LoginFailures { count: 0, locked_until: None, last_seen: now });
+        entry.count += 1;
+        entry.last_seen = now;
+        if entry.count >= LOGIN_MAX_FAILURES {
+            entry.locked_until = Some(now + LOGIN_LOCK);
+            entry.count = 0;
+        }
+    }
+    fn record_success(&self, ip: IpAddr) {
+        self.failures.lock().unwrap().remove(&ip);
+    }
 }
 
 fn ok(data: Value) -> Response {
@@ -66,12 +110,23 @@ struct LoginReq {
     password: Option<String>,
 }
 
-async fn login(State(state): State<AppState>, Json(req): Json<LoginReq>) -> Response {
+async fn login(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<LoginReq>,
+) -> Response {
+    // Real peer IP only; X-Forwarded-For is not trusted (spoofable).
+    let ip = addr.ip();
+    if state.login_guard.locked(ip) {
+        return err(StatusCode::TOO_MANY_REQUESTS, "too many failed logins, try later");
+    }
     let user = req.username.or(req.user_name).unwrap_or_default();
     let pass = req.password.unwrap_or_default();
     if !auth::check_credentials(&user, &pass, &state.cfg.admin_user, &state.cfg.admin_pass) {
+        state.login_guard.record_failure(ip);
         return err(StatusCode::UNAUTHORIZED, "invalid username or password");
     }
+    state.login_guard.record_success(ip);
     let now = now_ms() / 1000;
     match auth::issue(&state.cfg.jwt_secret, &user, now) {
         Ok(token) => ok(json!({
@@ -83,7 +138,16 @@ async fn login(State(state): State<AppState>, Json(req): Json<LoginReq>) -> Resp
     }
 }
 
-async fn health(State(state): State<AppState>) -> Response {
+async fn health(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    // Unauthenticated health is slim (status/version/sha only): detailed
+    // stats require a valid token so a public endpoint leaks nothing.
+    if !authorized(&state, &headers, None) {
+        return ok(json!({
+            "status": "ok",
+            "version": env!("CARGO_PKG_VERSION"),
+            "sha": option_env!("GIT_SHA").unwrap_or("dev"),
+        }));
+    }
     let st = state.syncer.status();
     let thumbs = state.thumbs.clone();
     let avatars = state.avatars.clone();
@@ -97,6 +161,7 @@ async fn health(State(state): State<AppState>) -> Response {
     ok(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
+        "sha": option_env!("GIT_SHA").unwrap_or("dev"),
         "upstream": st.upstream,
         "totalVideos": total,
         "thumbs": thumb_stats,
@@ -560,6 +625,25 @@ pub fn resolve_entity_url(upstream_base: &str, url: &str) -> Option<String> {
     }
 }
 
+pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+/// Stream-read a response body with a hard size cap: rejects on
+/// Content-Length first, then aborts as soon as chunks exceed the cap,
+/// so an oversized upstream response cannot exhaust memory.
+pub async fn read_limited(mut r: reqwest::Response, max: usize) -> Option<Vec<u8>> {
+    if r.content_length().map(|n| n > max as u64).unwrap_or(false) {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = r.chunk().await.ok()? {
+        if buf.len() + chunk.len() > max {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Some(buf)
+}
+
 async fn fetch_valid_image(resp: Option<reqwest::Response>) -> Option<(Vec<u8>, &'static str)> {
     let r = resp?;
     if !r.status().is_success() {
@@ -570,9 +654,9 @@ async fn fetch_valid_image(resp: Option<reqwest::Response>) -> Option<(Vec<u8>, 
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let bytes = r.bytes().await.ok()?;
+    let bytes = read_limited(r, MAX_IMAGE_BYTES).await?;
     let kind = validate_image(ct.as_deref(), &bytes)?;
-    Some((bytes.to_vec(), kind))
+    Some((bytes, kind))
 }
 
 /// One-time purge of poisoned cache entries (HTML saved as .img by older
@@ -759,7 +843,6 @@ pub fn router(state: AppState) -> Router {
         .route("/api/author/{id}/avatar", get(author_avatar))
         .route("/api/sync/status", get(sync_status))
         .route("/api/sync/run", post(sync_run))
-        .layer(tower_http::cors::CorsLayer::permissive())
         .with_state(state)
 }
 
@@ -987,5 +1070,18 @@ mod tests {
             )
             .unwrap();
         assert!(n >= 1, "trigram FTS should match Chinese substring, got {n}");
+    }
+    #[test]
+    fn login_guard_locks_after_max_failures() {
+        let guard = LoginGuard::default();
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        for _ in 0..LOGIN_MAX_FAILURES - 1 {
+            guard.record_failure(ip);
+            assert!(!guard.locked(ip));
+        }
+        guard.record_failure(ip);
+        assert!(guard.locked(ip));
+        guard.record_success(ip);
+        assert!(!guard.locked(ip));
     }
 }

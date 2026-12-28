@@ -48,8 +48,8 @@ App 里把服务器地址改成 `http://<NAS地址>:10202`，用 `ADMIN_USER/ADM
 
 | 接口 | 说明 |
 |---|---|
-| `GET /api/health` | 健康检查（免鉴权）：版本、上游状态、视频总数 |
-| `POST /api/auth/login` | `{username,password}` → `{token,expiresAt,userName}`，token 有效期 30 天 |
+| `GET /api/health` | 健康检查：免鉴权只回 `status/version/sha`；带 token 另回上游状态、视频总数、封面/头像/分类统计 |
+| `POST /api/auth/login` | `{username,password}` → `{token,expiresAt,userName}`，token 有效期 30 天；同 IP 连续失败 5 次锁定 15 分钟（429） |
 | `GET /api/feed` | 信息流。参数：`type=all\|favorite\|collect\|follow\|custom\|mix\|series`、`cateId`、`authorId`、`keyword`（标题/博主/标签全文搜索）、`category`（风格分类，见下，可与其它参数组合）、`order=random\|latest\|oldest`、`seed`（随机种子，翻页传同一种子不重不漏）、`page`、`pageSize`（≤60） |
 | `GET /api/categories` | 风格分类聚合：`{items:[{name,count}], total, categorized}`，按 count 降序，仅 count>0；未分类计入「其他」 |
 | `GET /api/summary` | 各分类准确计数 + 博主数 + 收藏夹/合集/短剧列表（带计数） |
@@ -131,11 +131,11 @@ DysyncApp ──▶ dysync-bridge (axum + SQLite) ──▶ 抖小云旧版 :101
   total/categorized/uncategorized 及官方标签覆盖率（tagCovered/tagCoverage）。
   旧库升级自动加列并回填分类，无需手动迁移。
 - 鉴权：中间层自有 JWT（HS256），与抖小云凭据解耦，App 拿不到抖小云密码。
+- 安全：登录按 IP 限流（连续失败 5 次锁 15 分钟）；无 CORS（原生 App 不需要）；播放流代理无总超时（仅无数据 30 秒断开），接口请求 30 秒总超时；封面/头像抓取流式限读 5MiB。镜像构建先跑测试+clippy，health 的 `sha` 可确认 NAS 拉到的镜像版本。
 - 资源：空闲内存 <50MB，单容器，数据在 `/data` 卷。
 
 ## 已知限制（MVP）
 
 - 时长/宽高（`durationMs/width/height`）暂未补全（阶段三 ffprobe）。
 - 无管理删除/去重/Web 管理页（阶段二）。
-- 登录无限流；公网暴露时请放在反代后面并开启 HTTPS。
-- 封面缓存无 LRU 上限清理。
+- 公网暴露时仍建议放在反代后面并开启 HTTPS（登录已限流、health 免鉴权只回状态与版本）。

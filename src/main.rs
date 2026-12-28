@@ -74,10 +74,10 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(avatars.clone().backfill_loop());
 
     api::purge_poisoned_image_cache(&cfg.data_dir).await;
-    let state = AppState { cfg: cfg.clone(), db, upstream, syncer, thumbs, avatars };
+    let state = AppState { cfg: cfg.clone(), db, upstream, syncer, thumbs, avatars, login_guard: Arc::new(api::LoginGuard::default()) };
     let app = api::router(state);
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
     tracing::info!("dysync-bridge listening on {} upstream={}", cfg.listen, cfg.upstream_url);
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
 }

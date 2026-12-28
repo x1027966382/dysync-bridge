@@ -1,5 +1,7 @@
 FROM rust:1-bookworm AS builder
 WORKDIR /build
+ARG GIT_SHA=dev
+ENV GIT_SHA=$GIT_SHA
 COPY Cargo.toml Cargo.lock* ./
 COPY src ./src
 RUN cargo build --release && strip target/release/dysync-bridge

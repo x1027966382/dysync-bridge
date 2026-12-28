@@ -8,6 +8,7 @@ pub struct Upstream {
     user: String,
     pass: String,
     http: reqwest::Client,
+    stream: reqwest::Client,
     token: Mutex<Option<String>>,
 }
 
@@ -52,7 +53,14 @@ impl Upstream {
             .timeout(Duration::from_secs(30))
             .build()
             .expect("http client");
-        Self { base, user, pass, http, token: Mutex::new(None) }
+        // Stream proxy: no total timeout (long playback / paused connections
+        // would be cut at 30s); only fail when no data arrives for a while.
+        let stream = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
+            .build()
+            .expect("stream client");
+        Self { base, user, pass, http, stream, token: Mutex::new(None) }
     }
 
     pub async fn login(&self) -> anyhow::Result<String> {
@@ -139,7 +147,7 @@ impl Upstream {
 
     /// Raw GET for stream/cover proxying, forwarding Range if present.
     pub async fn get_raw(&self, path: &str, range: Option<&str>) -> anyhow::Result<reqwest::Response> {
-        let mut req = self.http.get(format!("{}{}", self.base, path));
+        let mut req = self.stream.get(format!("{}{}", self.base, path));
         if let Some(r) = range {
             req = req.header(reqwest::header::RANGE, r);
         }
@@ -147,7 +155,7 @@ impl Upstream {
     }
 
     pub async fn get_url(&self, url: &str) -> anyhow::Result<reqwest::Response> {
-        Ok(self.http.get(url).send().await?)
+        Ok(self.stream.get(url).send().await?)
     }
 
     /// GET an absolute URL with optional Referer / User-Agent (Douyin CDN
@@ -158,7 +166,7 @@ impl Upstream {
         referer: Option<&str>,
         user_agent: Option<&str>,
     ) -> anyhow::Result<reqwest::Response> {
-        let mut req = self.http.get(url);
+        let mut req = self.stream.get(url);
         if let Some(r) = referer {
             req = req.header(reqwest::header::REFERER, r);
         }

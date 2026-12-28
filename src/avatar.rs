@@ -343,12 +343,9 @@ async fn fetch_valid(resp: Option<reqwest::Response>) -> Option<(Vec<u8>, &'stat
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let bytes = r.bytes().await.ok()?;
-    if bytes.len() > 5 * 1024 * 1024 {
-        return None;
-    }
+    let bytes = crate::api::read_limited(r, crate::api::MAX_IMAGE_BYTES).await?;
     let kind = validate_image(ct.as_deref(), &bytes)?;
-    Some((bytes.to_vec(), kind))
+    Some((bytes, kind))
 }
 
 /// Static URL path guesses on the upstream server for a local avatar path
