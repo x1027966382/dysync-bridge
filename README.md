@@ -38,17 +38,6 @@ docker pull ghcr.io/x1027966382/dysync-bridge:latest
 首次启动自动全量同步（5.6 万条约几分钟），之后每 10 分钟增量同步。
 App 里把服务器地址改成 `http://<NAS地址>:10202`，用 `ADMIN_USER/ADMIN_PASS` 登录。
 
-端口发布是显式双栈（compose 里分别绑 `0.0.0.0` 与 `::`）：只写
-`"10202:10202"` 时 fnOS/Docker 在开启 IPv6 的环境下可能只发布到 IPv6，
-表现为域名（IPv6）能连、局域网 IPv4 地址连接超时。已部署的 NAS 改完
-compose 后必须重建容器才生效（只 `pull` 镜像不够）：
-
-```bash
-cd /vol1/1000/dysync && docker compose up -d
-ss -tlnp | grep 10202   # 应同时看到 0.0.0.0:10202 与 [::]:10202
-curl -s http://192.168.5.9:10202/api/health   # 局域网 IPv4 应返回 status ok
-```
-
 本地开发：`cargo run`（需先 export 上面必填变量），`cargo test` 跑单元测试。
 
 ## API

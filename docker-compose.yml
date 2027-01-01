@@ -4,18 +4,7 @@ services:
     container_name: dysync-bridge
     restart: unless-stopped
     ports:
-      # 显式双栈发布：只写 "10202:10202" 时，fnOS/Docker 在开启 IPv6 的
-      # 环境下可能只发布到 [::]，表现为域名（IPv6）能连、局域网 IPv4
-      # 地址（如 192.168.5.9:10202）连接超时。两条分别绑 0.0.0.0 与 ::，
-      # 保证 IPv4 局域网与 IPv6 域名两条路都通。
-      - target: 10202
-        published: 10202
-        host_ip: "0.0.0.0"
-        protocol: tcp
-      - target: 10202
-        published: 10202
-        host_ip: "::"
-        protocol: tcp
+      - "10202:10202"
     environment:
       # 抖小云地址（局域网内地址即可，不要暴露公网）
       UPSTREAM_URL: "http://192.168.1.10:10101"
